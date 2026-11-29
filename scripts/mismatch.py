@@ -37,6 +37,8 @@ def comparison_procedure(root, item):
 def contrast_axes(space, configs):
     """A contrast changes declared numeric parameters and, optionally, one model selector."""
     rule = space.get("mismatch_contrast")
+    if rule is None and "joint_search" in space:
+        rule = {"parameter_paths": list(space["joint_search"]["axes"])}
     if rule is None:
         return None
     require(isinstance(rule, dict) and rule.keys() <= {"parameter_paths", "representation_path", "delivered_input_file"},
@@ -46,7 +48,10 @@ def contrast_axes(space, configs):
     require(isinstance(parameters, list) and (parameters or family) and all(isinstance(p, str) and p.startswith("/") for p in parameters),
             "失配对照须列出本轮实际调节的生理参数配置路径")
     require(family is None or isinstance(family, str) and family.startswith("/"), "模型表示须对应单独的配置路径")
-    paths = parameters + ([family] if family else [])
+    derived = space.get("joint_search", {}).get("derived", {})
+    require(isinstance(derived, dict) and all(isinstance(p, str) and p.startswith("/") for p in derived),
+            "派生量须使用实际配置中的独立字段路径")
+    paths = parameters + ([family] if family else []) + list(derived)
     delivered = rule.get("delivered_input_file")
     if delivered is not None:
         require(isinstance(delivered, str) and bool(delivered.strip()) and "\\" not in delivered
@@ -189,6 +194,7 @@ def _stratum(members, seen, parameters, family_path, affected):
     if missing or len(protocols) != 1:
         result["reason"] = "待补已登记的配置、重复或共同的输入、实测来源与取数规则"
         return result
+    result["compatible_config_refs"] = [trial["config_ref"] for trial in trials if trial["all_required_passed"]]
     for family, values in varying.items():
         if 0 < len(compatible[family]) < len(values):
             result["parameter_witnesses"].append(dict(family=family, passing_configs=compatible[family]))
@@ -244,7 +250,7 @@ def diagnose(root, plan, baseline, completion, scores, empirical):
         result["contrast_issue"] = "事前登记的参数范围文件已改变，无法据此归因"
         return result
     space = read(source)
-    if "mismatch_contrast" not in space:
+    if "mismatch_contrast" not in space and "joint_search" not in space:
         return result
     configs = {}
     for ref, digest in saved["configs"].items():
@@ -258,8 +264,9 @@ def diagnose(root, plan, baseline, completion, scores, empirical):
     seen = _registered_runs(root, plan, baseline, {e["id"]: e for e in completion["comparisons"]}, scores, configs,
                             rule.get("delivered_input_file"))
     groups = defaultdict(list)
+    differing = parameters + ([family] if family else []) + list(space.get("joint_search", {}).get("derived", {}))
     for digest, (ref, config) in configs.items():
-        groups[_fixed(config, parameters + ([family] if family else []))].append((digest, (ref, config)))
+        groups[_fixed(config, differing)].append((digest, (ref, config)))
     affected = {scores[r["comparison_id"]]["config_fingerprint"] for r in gaps
                 if r["status"] == "unmet" and r.get("comparison_id") in scores} if gaps else None
     result.update(parameter_paths=parameters, representation_path=family, search_ref=saved["ref"],

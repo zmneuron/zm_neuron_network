@@ -79,6 +79,18 @@ def values(value):
         yield number(value)
 
 
+def arithmetic_result(operation, numbers, identity):
+    if operation == "product":
+        return math.prod(numbers)
+    if operation == "sum":
+        return sum(numbers)
+    if operation == "ratio" and len(numbers) == 2:
+        if numbers[1] == 0:
+            raise ValueError(f"Zero denominator in arithmetic derivation: {identity}")
+        return numbers[0] / numbers[1]
+    raise ValueError(f"Unsupported arithmetic derivation: {identity}; use a recorded project check")
+
+
 def convert(value, source_unit, target_unit):
     source_unit, target_unit = unit_name(source_unit), unit_name(target_unit)
     source, target = unit_scale(source_unit), unit_scale(target_unit)
@@ -334,14 +346,7 @@ def check_runtime(project, config_path, config, mappings, runtime_path, report):
                 raise ValueError(f"Missing operand unit/source: {identity}")
             numbers.append(number(operand["value"]))
         operation = item.get("operation")
-        if operation == "product":
-            calculated = math.prod(numbers)
-        elif operation == "sum":
-            calculated = sum(numbers)
-        elif operation == "ratio" and len(numbers) == 2:
-            calculated = numbers[0] / numbers[1]
-        else:
-            raise ValueError(f"Unsupported arithmetic derivation: {identity}; use a recorded project check")
+        calculated = arithmetic_result(operation, numbers, identity)
         row = mapping[identity]
         result = calculated if unit_name(item["result_unit"]) == unit_name(row["model_unit"]) else convert(calculated, item["result_unit"], row["model_unit"])
         if not same(result, pointer(config, row["config_path"]), float(row.get("rtol") or 1e-9), float(row.get("atol") or 0)):

@@ -113,7 +113,7 @@ def evaluate(sweep, model, *, include_windows=False):
         metrics["windows"] = [
             {"start_ms": int(start), "stop_ms": int(stop),
              "measured_delta_mv": float(observed), "predicted_delta_mv": float(estimate),
-             "model_minus_measured_mv": float(error)}
+             "model_minus_measured_mv": float(error), "absolute_error_mv": abs(float(error))}
             for (start, stop), observed, estimate, error in zip(BINS_MS, sweep.delta_mv, predicted, residual)
         ]
     return metrics

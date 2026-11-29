@@ -138,6 +138,12 @@ class MismatchTests(unittest.TestCase):
     def test_equal_predictions_preserve_both_explanations(self):
         self.assertEqual(self.run_contrast(["rc", "equivalent_rc"])["contrasts"][0]["outcome"], "multiple_representations_fit")
 
+    def test_all_passing_combinations_are_returned_without_selecting_a_single_winner(self):
+        self.target["criterion"]["bounds"] = [-50, 50]
+        fixture.dump(self.root, "targets.json", [self.target])
+        group, = self.run_contrast(["rc"])["contrasts"]
+        self.assertCountEqual(group["compatible_config_refs"], ["rc-100.json", "rc-185.json"])
+
     def test_adjusting_the_current_representation_takes_precedence(self):
         group, = self.run_contrast(["instant", "rc"], focus="rc-100")["contrasts"]
         self.assertEqual(group["mismatched_families"], ["rc"])

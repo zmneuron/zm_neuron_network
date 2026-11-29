@@ -3,7 +3,7 @@
 import argparse
 import json
 from itertools import product
-from math import sqrt
+from math import isfinite, sqrt
 from pathlib import Path
 from statistics import fmean
 
@@ -21,7 +21,10 @@ NEW_CURRENT_PA = -110
 def score_parameters(training, parameters):
     sweeps = [evaluate(sweep, parameters, include_windows=True) for sweep in training]
     rmse = sqrt(fmean(sweep["weighted_rmse_mv"] ** 2 for sweep in sweeps))
-    return {"parameters": parameters, "training_rmse_mv": rmse, "sweeps": sweeps}
+    early = sqrt(fmean(sweep["early_rmse_mv"] ** 2 for sweep in sweeps))
+    late = sqrt(fmean(sweep["late_model_minus_measured_mv"] ** 2 for sweep in sweeps))
+    return {"parameters": parameters, "training_rmse_mv": rmse, "early_rmse_mv": early,
+            "late_rmse_mv": late, "sweeps": sweeps}
 
 
 def evaluate_grid(training):
@@ -64,24 +67,44 @@ def compare_development(training):
     }
 
 
-def run(path, *, development_only=False):
+def run(path, *, development_only=False, development_limits=None):
+    if development_limits is not None:
+        fields = {"training_rmse_mv", "early_rmse_mv", "late_rmse_mv"}
+        if (not isinstance(development_limits, dict) or not development_limits
+                or not development_limits.keys() <= fields or
+                not all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in development_limits.values())):
+            raise ValueError("Development limits must be prespecified nonnegative finite RMSE values in mV")
     with open_specimen(path) as nwb:
         training = [read_sweep(nwb, number, current) for number, current in TRAIN.items()]
-        if development_only:
+        if development_only and development_limits is None:
             return compare_development(training)
         candidates = evaluate_grid(training)
-        winner = min(candidates, key=lambda row: row["training_rmse_mv"])
+        result = {"specimen": SPECIMEN, "file_id": 491200821, "development_grid": candidates,
+                  "grid_condition_evaluations": sum(len(row["sweeps"]) for row in candidates)}
+        eligible = candidates
+        if development_limits is not None:
+            for row in candidates:
+                row["development_checks"] = {field: row[field] <= bound for field, bound in development_limits.items()}
+            eligible = [row for row in candidates if all(row["development_checks"].values())]
+            result["development_limits_mv"] = development_limits
+            result["compatible_parameters"] = [row["parameters"] for row in eligible]
+        if development_only:
+            result.update(compare_development(training))
+            return result
+        if not eligible:
+            return dict(result, frozen_models={}, held_out={}, evaluation_status="not_opened_no_eligible_candidate")
+        winner = min(eligible, key=lambda row: row["training_rmse_mv"])
         frozen = {"joint_RC": winner["parameters"], "ohmic": fit(training, [0])}
         stronger_step = read_sweep(nwb, NEW_SWEEP, NEW_CURRENT_PA)
         held_out = {
             name: evaluate(stronger_step, model, include_windows=True)
             for name, model in frozen.items()
         }
-    return {
-        "specimen": SPECIMEN, "file_id": 491200821, "development_grid": candidates,
-        "grid_condition_evaluations": sum(len(row["sweeps"]) for row in candidates),
-        "frozen_models": frozen, "held_out": held_out,
-    }
+        if development_limits is not None:
+            result["held_out_compatible"] = [
+                {"parameters": p, "prediction": held_out["joint_RC"] if p == winner["parameters"]
+                 else evaluate(stronger_step, p, include_windows=True)} for p in result["compatible_parameters"]]
+    return dict(result, frozen_models=frozen, held_out=held_out)
 
 
 if __name__ == "__main__":
@@ -89,5 +112,9 @@ if __name__ == "__main__":
     parser.add_argument("nwb", type=Path, help="Local path to the original Allen NWB file 491200821")
     parser.add_argument("--compare-development", action="store_true",
                         help="Compare fitted representations on the four development steps only")
+    parser.add_argument("--development-limits", type=Path,
+                        help="JSON of prespecified maximum training_rmse_mv, early_rmse_mv and/or late_rmse_mv")
     args = parser.parse_args()
-    print(json.dumps(run(args.nwb, development_only=args.compare_development), indent=2, allow_nan=False))
+    limits = json.loads(args.development_limits.read_text(encoding="utf-8-sig")) if args.development_limits else None
+    print(json.dumps(run(args.nwb, development_only=args.compare_development, development_limits=limits),
+                     indent=2, allow_nan=False))

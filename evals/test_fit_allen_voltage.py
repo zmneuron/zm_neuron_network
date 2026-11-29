@@ -81,8 +81,10 @@ class VoltageFitTests(unittest.TestCase):
         edges = np.rint(BINS_MS * fs / 1000).astype(int)
         bins = np.array([unit_response[start:stop].mean() for start, stop in edges])
 
-        def compare(offset):
+        def compare(offset, *, limits=None, development_only=False, forbid_holdout=False):
             def read(_nwb, number, current):
+                if forbid_holdout:
+                    self.assertIn(number, joint_grid.TRAIN)
                 measured = current * bins
                 if number == joint_grid.NEW_SWEEP:
                     measured = measured + offset
@@ -90,7 +92,7 @@ class VoltageFitTests(unittest.TestCase):
 
             with patch.object(joint_grid, "open_specimen", return_value=nullcontext(None)), \
                     patch.object(joint_grid, "read_sweep", side_effect=read):
-                return joint_grid.run(None)
+                return joint_grid.run(None, development_only=development_only, development_limits=limits)
 
         clean, shifted = compare(0), compare(5)
         self.assertEqual(clean["frozen_models"], shifted["frozen_models"])
@@ -109,6 +111,30 @@ class VoltageFitTests(unittest.TestCase):
         for window in final["windows"]:
             self.assertAlmostEqual(window["predicted_delta_mv"] - window["measured_delta_mv"], -5)
             self.assertAlmostEqual(window["model_minus_measured_mv"], -5)
+            self.assertAlmostEqual(window["absolute_error_mv"], 5)
+
+        limits = {"early_rmse_mv": 3, "late_rmse_mv": 0.25}
+        development = compare(20, limits=limits, development_only=True, forbid_holdout=True)
+        self.assertNotIn("held_out", development)
+        accepted = development["compatible_parameters"]
+        self.assertGreater(len(accepted), 1)
+        expected = [r["parameters"] for r in development["development_grid"]
+                    if r["early_rmse_mv"] <= 3 and r["late_rmse_mv"] <= 0.25]
+        self.assertEqual(accepted, expected)
+        tested = compare(20, limits=limits)
+        self.assertEqual([r["parameters"] for r in tested["held_out_compatible"]], accepted)
+        self.assertEqual(tested["frozen_models"]["joint_RC"], clean["frozen_models"]["joint_RC"])
+
+    def test_no_eligible_candidate_keeps_test_sweep_unopened(self):
+        def read(_nwb, number, current):
+            self.assertIn(number, joint_grid.TRAIN)
+            return Sweep(number, current, 20000, -75, np.full(len(BINS_MS), 3.14159))
+        with patch.object(joint_grid, "open_specimen", return_value=nullcontext(None)), \
+                patch.object(joint_grid, "read_sweep", side_effect=read):
+            result = joint_grid.run(None, development_limits={"training_rmse_mv": 0})
+        self.assertEqual(result["compatible_parameters"], [])
+        self.assertEqual(result["held_out"], {})
+        self.assertEqual(len(result["development_grid"]), 9)
 
 
 if __name__ == "__main__":

@@ -321,9 +321,14 @@ def capture_review(project, plan_path="docs/task_plan.json", skill=None):
         local(root, space.get("rationale_ref"))
         from mismatch import contrast_axes
         configurations = {ref: json_value(root, ref) for ref in configs}
-        contrast_axes(space, configurations)
+        if "joint_search" not in space:
+            contrast_axes(space, configurations)
         baseline["parameter_space"] = dict(ref=space_ref, sha256=fingerprint(local(root, space_ref)),
             configs={ref: calibration.fingerprint(cfg) for ref, cfg in configurations.items()})
+        if "joint_search" in space:
+            from joint_search import check_design
+            baseline["parameter_space"]["joint_search"] = check_design(root, space, configurations)
+            baseline["parameter_space"]["rationale_sha256"] = fingerprint(local(root, space["rationale_ref"]))
     if review.get("previous_analysis_ref"):
         previous = local(root, review["previous_analysis_ref"])
         previous_analysis = read(previous)
@@ -2297,6 +2302,16 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             try: report["checks"]["delivery"] = _delivery(root, completion.get("delivery"), plan, analysis, axes)
             except (OSError, ValueError, TypeError, KeyError) as error: report["issues"].append(f"delivery: {error}")
         additional_pending = list(plan_gaps)
+        grid = None
+        saved_space = baseline.get("parameter_space", {})
+        if (not historical and plan["review_contract"] == CONTRACT and "joint_search" in saved_space
+                and (full or plan.get("mode") in {"build", "modify"})):
+            from joint_search import check_runs
+            require(saved_space["ref"] == plan["review"].get("parameter_space_ref"), "当前参数清单与事前联合设计不符")
+            grid = check_runs(root, saved_space, plan["plan_id"], analysis.get("runs", []), plan["model_version"])
+            report["checks"]["joint_search"] = grid
+            if grid["remaining_tasks"]:
+                additional_pending.append("joint_search")
         if empirical["status"] in {"not_satisfied", "not_evaluated"}:
             calibration_axis = report["axes"]["calibration"]
             calibration_axis.setdefault("declared_status", axes["calibration"]["status"])
@@ -2364,9 +2379,13 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         if (regulation_scope(plan) or {}).get("mode") == "implementation" and not regulation.get("complete"):
             report["unmet_requirements"].append("regulation_minimum_study")
             pending.append("regulation_minimum_study")
-        try: _decision(root, completion, pending, datasets, plan, baseline, components, comparisons,
-                       analysis.get("runs", []), verified_negative, science, report["checks"].get("final_evidence"),
-                       report["checks"].get("empirical_calibration"), report["checks"].get("followup"), adopted=adopted)
+        try:
+            if grid and grid["remaining_tasks"] and decision["action"] == "stop" and decision.get("stop_reason") in {
+                    "range_exhausted", "no_justified_batch", "independent_non_support"}:
+                raise ValueError("联合设计仍有未完成的组合、条件或重复，须保留已做比较及其结果")
+            _decision(root, completion, pending, datasets, plan, baseline, components, comparisons,
+                      analysis.get("runs", []), verified_negative, science, report["checks"].get("final_evidence"),
+                      report["checks"].get("empirical_calibration"), report["checks"].get("followup"), adopted=adopted)
         except (OSError, ValueError, TypeError, KeyError) as error:
             report["issues"].append(f"decision: {error}")
             if decision.get("action") == "stop":
@@ -2377,6 +2396,11 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         if full_current and not historical:
             stop_verified = report["checks"].get("stop_decision", {}).get("status") == "passed"
             work = _remaining_work(root, plan, analysis, report["checks"]["followup"], comparisons, stop_verified=stop_verified)
+            if grid and grid["remaining_tasks"] and not stop_verified:
+                example = " / ".join(grid["remaining_examples"][0])
+                work["pending"].insert(0, f"联合搜索尚缺 {grid['remaining_tasks']} 项。先核对已有输出，"
+                                          f"按剩余授权补齐组合、条件和重复，例如 {example}。")
+                work["status"] = "incomplete"
             report["checks"]["remaining_work"] = work
             report["issues"].extend("remaining_work: " + error for error in work["errors"])
             if work["pending"] or work["unclassified"]:
@@ -2388,7 +2412,8 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             report["unmet_requirements"].append("current_final_delivery_review")
             report["goal_complete"] = False
         report["ready_to_deliver"] = (axes["delivery"].get("status") == "complete" and not report["issues"]
-                                      and not (decision["action"] == "complete" and "remaining_work" in pending))
+                                      and not (decision["action"] == "complete"
+                                               and ("remaining_work" in pending or "joint_search" in pending)))
         report["consistent"] = not report["issues"]
         report["status"] = "failed" if report["issues"] else "passed" if report["goal_complete"] else "incomplete"
         report["progress"] = render_progress(root, plan, analysis, report)

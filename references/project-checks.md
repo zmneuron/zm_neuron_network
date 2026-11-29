@@ -90,6 +90,8 @@ python <skill_dir>/scripts/check_project.py --project <project> --phase implemen
 
 ## 逐阶段回查与结束条件
 
+采用[有限联合搜索](fit-recordings.md#有限组合怎样登记和核对)的工程在事前保存各独立参数档位、原始对照、排定组合和条件与重复。完整研究和指定的构建或修改任务通过[联合设计和实际运行核对](../scripts/joint_search.py)计算 `checks.joint_search`，给出原始组合数、剔除与未采样数、实际完成和待补任务。生理误差及独立检验由原校准与采用检查分别判定。
+
 常规联合入口是 `python scripts/check_project.py --project <project> --phase implemented`。进入最终交付时用 `--phase delivery`。退出码 0、2、1 分别表示本次适用检查通过、已经核对但尚未完成、发现错误。可分别查看 `structure_status` 和 `completion_status`。完整模型交付看 `final_model_ready`，发送正文另看 `ready_to_send_final_model`。限定任务按原委托作答。
 
 完整建模在转阶段、发现失配和准备交付时使用下表。顺查时从研究者原始委托出发，确认本步交给下一步的内容。倒查时另走一条能暴露共同错误的计算路径。例如，用逐细胞脉冲时刻和记录时长重算发放率，再与报告中的群体汇总相对照。重复阅读同一份汇总不能发现它共同使用的错误分母。
