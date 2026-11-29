@@ -1968,6 +1968,76 @@ def _decision(root, completion, required_pending, datasets, plan, baseline, comp
         text(decision.get("next_action"), "next action")
 
 
+def _remaining_work(root, plan, analysis, followup, comparisons, *, stop_verified=False):
+    """Reconcile the written conclusions with actions that still belong to this commission."""
+    from remaining_work import inspect_remaining_work
+    result = inspect_remaining_work(root, plan, analysis, comparisons=comparisons, pause_verified=stop_verified)
+    decision = analysis.get("completion_review", {}).get("decision", {})
+    needs_data = set(result.get("needs_data", []))
+    currently_feasible = set(result["pending"]) - needs_data
+    result["pending"] = list(dict.fromkeys([*result["pending"], *followup.get("remaining_work", [])]))
+    alternatives = decision.get("alternatives", [])
+    if not isinstance(alternatives, list):
+        result["errors"].append("请核对已登记的备选工作及其可行性。")
+        alternatives = []
+    # Only a verified stop can defer a named action. A provider failure for one
+    # dataset does not defer an analysis of records already available.
+    if stop_verified and decision.get("stop_reason") in {"resources_unavailable", "missing_data"}:
+        waiting = {row["method"].strip() for row in alternatives if isinstance(row, dict)
+                   and row.get("feasible") is False and isinstance(row.get("method"), str)} - currently_feasible
+        missing_ids = decision.get("dataset_ids", [])
+        items = decision.get("work_items", [])
+        if decision["stop_reason"] == "missing_data" and isinstance(missing_ids, list) and isinstance(items, list):
+            for item in items:
+                if (isinstance(item, dict) and isinstance(item.get("action"), str) and item["action"] in needs_data
+                        and item.get("dataset_id") in missing_ids):
+                    waiting.add(item["action"].strip())
+        result["waiting"] = []
+        for field in ("pending", "unclassified"):
+            result["waiting"].extend(x for x in result[field] if x.strip() in waiting)
+            result[field] = [x for x in result[field] if x.strip() not in waiting]
+    for option in alternatives:
+        if isinstance(option, dict) and option.get("feasible") is True:
+            method = option.get("method")
+            result["pending"].append(method.strip() if isinstance(method, str) and method.strip()
+                                     else "执行已标为可行的原题比较，补明具体方法。")
+    budget = analysis.get("completion_review", {}).get("budget", {})
+    if not isinstance(budget, dict):
+        budget = {}
+    limit, consumed = budget.get("limit"), budget.get("consumed")
+    calls_spent = (budget.get("unit") == "simulator calls" and type(limit) is int
+                   and type(consumed) is int and consumed >= limit)
+    batch = decision.get("next_batch", [])
+    if not isinstance(batch, list):
+        result["errors"].append("请核对登记的下一批参数组合。")
+    else:
+        for row in batch:
+            if not isinstance(row, dict) or not isinstance(row.get("parameters"), dict) or not row["parameters"]:
+                result["errors"].append("已登记下一批计算，尚需核对具体参数。")
+                continue
+            params = "、".join(f"{key}={value}" for key, value in row["parameters"].items())
+            candidate = f"{row.get('component', '模型')} 的已定组合 {params}"
+            paused_for = decision.get("stop_reason") if stop_verified else None
+            missing_input = paused_for == "missing_data" and any(
+                opt.get("component") == row.get("component") and opt.get("dataset_ids")
+                and set(opt["dataset_ids"]) <= set(decision.get("dataset_ids", []))
+                for opt in alternatives if isinstance(opt, dict) and opt.get("feasible") is False)
+            if paused_for == "resources_unavailable" or missing_input:
+                result.setdefault("waiting", []).append(candidate + "，恢复条件为" + decision["recovery_condition"])
+            elif calls_spent:
+                message = f"{candidate} 需要新增仿真，已用 {consumed}/{limit} 次。核对现有结果可做的比较及该组合的恢复条件。"
+                if paused_for == "budget_exhausted":
+                    result.setdefault("waiting", []).append(message)
+                else:
+                    result["pending"].append(message)
+            else:
+                result["pending"].append(f"在原授权内运行 {candidate}，按原判据复核结果。")
+    result["pending"] = list(dict.fromkeys(result["pending"]))
+    result["pending"].sort(key=lambda action: action in needs_data)
+    result["status"] = ("failed" if result["errors"] else "incomplete" if result["pending"] or result["unclassified"] else "passed")
+    return result
+
+
 def _reconcile_measurements(plan, report):
     """Keep the displayed axes and answers consistent with the actual sampled observations."""
     evidence = report["checks"]["final_evidence"]
@@ -2131,13 +2201,16 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
                 previous = read(local(root, baseline["previous_analysis"]["ref"]))
                 decision = previous.get("completion_review", {}).get("decision", {})
                 report["next_action"] = decision.get("next_action")
-                if decision.get("action") == "continue":
-                    followup = check_round_followup(root, plan, {"runs": [], "completion_review": {}}, baseline, {})
-                    report["checks"]["followup"] = followup
-                    report["unmet_requirements"].extend(followup["pending"])
-                    report["issues"].extend(followup["issues"])
-                    if followup["issues"]:
-                        report.update(status="failed", consistent=False)
+                empty = {"runs": [], "completion_review": {}}
+                followup = check_round_followup(root, plan, empty, baseline, {})
+                report["checks"]["followup"] = followup
+                report["unmet_requirements"].extend(followup["pending"])
+                report["issues"].extend(followup["issues"])
+                if followup.get("remaining_work"):
+                    report["checks"]["remaining_work"] = dict(status="incomplete", pending=followup["remaining_work"],
+                                                               unclassified=[], errors=[])
+                if followup["issues"]:
+                    report.update(status="failed", consistent=False)
                 report["work_state"] = "resume_required"
             report["warnings"].append("Analysis has not been produced; execution and scientific completion remain unassessed.")
             report["unmet_axes"] = list(plan["review"]["required_axes"])
@@ -2298,12 +2371,24 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             report["issues"].append(f"decision: {error}")
             if decision.get("action") == "stop":
                 report["checks"]["stop_decision"] = {"status": "failed", "issues": [str(error)]}
+        else:
+            if full_current and not historical and decision["action"] == "stop":
+                report["checks"]["stop_decision"] = {"status": "passed", "reason": decision["stop_reason"]}
+        if full_current and not historical:
+            stop_verified = report["checks"].get("stop_decision", {}).get("status") == "passed"
+            work = _remaining_work(root, plan, analysis, report["checks"]["followup"], comparisons, stop_verified=stop_verified)
+            report["checks"]["remaining_work"] = work
+            report["issues"].extend("remaining_work: " + error for error in work["errors"])
+            if work["pending"] or work["unclassified"]:
+                report["unmet_requirements"].append("remaining_work")
+                pending.append("remaining_work")
         report["goal_complete"] = (not pending and not report["issues"] and completion["decision"]["action"] == "complete"
                                    and not historical and (not full or full_current))
         if full and report["goal_complete"] and checkpoint != "delivery":
             report["unmet_requirements"].append("current_final_delivery_review")
             report["goal_complete"] = False
-        report["ready_to_deliver"] = axes["delivery"].get("status") == "complete" and not report["issues"]
+        report["ready_to_deliver"] = (axes["delivery"].get("status") == "complete" and not report["issues"]
+                                      and not (decision["action"] == "complete" and "remaining_work" in pending))
         report["consistent"] = not report["issues"]
         report["status"] = "failed" if report["issues"] else "passed" if report["goal_complete"] else "incomplete"
         report["progress"] = render_progress(root, plan, analysis, report)
@@ -2330,7 +2415,13 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
                 report["progress"] = render_progress(root, plan, analysis, report)
     except (OSError, ValueError, TypeError, KeyError) as error:
         report["issues"].append(str(error))
-    if response_file or sent_response_file:
+    work = report["checks"].get("remaining_work", {})
+    active_work = bool(work.get("pending") or work.get("unclassified"))
+    verified_stop = report["checks"].get("stop_decision", {}).get("status") == "passed"
+    if (response_file or sent_response_file) and not report["goal_complete"] and (verified_stop or
+            active_work and decision.get("action") == "complete"):
+        report["ready_to_send"] = False
+    elif response_file or sent_response_file:
         try:
             require(checkpoint == "delivery" and report.get("ready_to_deliver"),
                     "Check the complete current report, figures and data before checking a response file")
@@ -2355,10 +2446,22 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         report["next_action"] = decision.get("next_action")
         measured_stop = plan.get("review_contract") == CONTRACT and decision.get("action") == "stop" and decision.get("stop_reason") in {
             "range_exhausted", "no_justified_batch", "independent_non_support"}
-        report["work_state"] = ("final_model" if report["final_model_ready"] else "repair_required" if report["issues"]
-                                else "scientific_failure" if measured_stop else "paused" if decision.get("action") == "stop" else "continue_required"
-                                if "current_final_delivery_review" not in report.get("unmet_requirements", []) else "awaiting_delivery")
-        if report["work_state"] == "paused":
+        state = "continue_required"
+        if verified_stop and decision.get("stop_reason") == "user_decision":
+            state = "paused"
+        elif report["final_model_ready"]:
+            state = "final_model"
+        elif report["issues"]:
+            state = "repair_required"
+        elif not active_work:
+            if measured_stop:
+                state = "scientific_failure"
+            elif decision.get("action") == "stop":
+                state = "paused"
+            elif "current_final_delivery_review" in report.get("unmet_requirements", []):
+                state = "awaiting_delivery"
+        report["work_state"] = state
+        if state == "paused":
             report["recovery_condition"] = decision.get("recovery_condition")
     report["read_next"] = sorted(set(report["read_next"]))
     return report
@@ -2472,6 +2575,12 @@ def stage_report_text(root, plan, report):
                 for field, title in (("gap", "当前缺口"), ("recovery_condition", "恢复条件")):
                     if isinstance(decision.get(field), str) and decision[field].strip():
                         lines += ["", "## " + title, "", decision[field].strip()]
+    work = report["checks"].get("remaining_work", {})
+    if work.get("pending"):
+        label = "恢复后仍需处理" if report.get("work_state") == "paused" else "原任务尚待执行的工作"
+        lines += ["", "## " + label, "", *["- " + item for item in work["pending"]]]
+    if work.get("unclassified"):
+        lines += ["", "## 须对照原任务判断的建议", "", *["- " + item for item in work["unclassified"]]]
     if report.get("next_action"):
         lines += ["", "## 下一项工作", "", report["next_action"]]
     return "\n".join(lines) + "\n"
@@ -2504,7 +2613,11 @@ def main(argv=None):
         result = capture_review(args.project, args.plan, args.skill) if args.capture else check_review(
             args.project, args.plan, args.checkpoint, args.skill, historical=args.historical,
             response_file=args.response_file, sent_response_file=args.sent_response_file)
-        if args.response_output:
+        work = result.get("checks", {}).get("remaining_work", {})
+        if (args.response_output and not result.get("final_model_ready") and
+                (work.get("pending") or work.get("unclassified") or result.get("work_state") in {"paused", "scientific_failure"})):
+            result["final_response_written"] = False
+        elif args.response_output:
             require(not args.capture and args.checkpoint == "delivery" and result.get("ready_to_deliver")
                     and (not result.get("full_model_task") or result.get("final_model_ready")),
                     "Cannot export a final response before delivery review passes")

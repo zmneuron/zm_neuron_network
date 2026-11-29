@@ -251,7 +251,7 @@ def check_project(project, plan_path="docs/task_plan.json", phase="implemented",
     report.update(structure_status=structure["status"], completion_status=completion["status"],
                   goal_complete=False, ready_to_deliver=False, final_model_ready=False, matches_real_data=False)
     if not historical:
-        for field in ("stage_review", "work_state", "next_action", "unmet_axes", "unmet_requirements"):
+        for field in ("stage_review", "work_state", "continue_now", "next_action", "unmet_axes", "unmet_requirements"):
             if field in completion:
                 report[field] = completion[field]
     if completion.get("status") == "failed":
@@ -313,7 +313,7 @@ def main(argv=None):
         except (OSError, ValueError) as error:
             report.update(status="failed", goal_complete=False, ready_to_deliver=False, final_model_ready=False, matches_real_data=False)
             if report.get("work_state") == "final_model":
-                report.update(work_state="repair_required", next_action=f"Choose a new project-local report path: {error}")
+                report.update(work_state="repair_required", continue_now=True, next_action=f"Choose a new project-local report path: {error}")
             report["issues"].append(str(error))
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     return {"passed": 0, "incomplete": 2}.get(report["status"], 1)

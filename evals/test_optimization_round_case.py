@@ -127,6 +127,69 @@ class OptimizationRoundChecks(unittest.TestCase):
         self.assertNotEqual(prior["review_context"]["requirements_sha256"], record["review_context"]["requirements_sha256"])
         self.assertEqual(case.read(root, case.ANALYSIS)["completion_review"]["budget"]["consumed"], 2)
 
+    def test_completed_axes_do_not_cancel_a_registered_next_parameter_batch(self):
+        root = self.project
+        with restore(root, case.ANALYSIS):
+            data = case.read(root, case.ANALYSIS)
+            data["completion_review"]["decision"]["next_batch"] = [
+                dict(component="baseline", parameters={"drive_mV": 24}, rationale_ref=case.PROTOCOL)]
+            case.dump(root, case.ANALYSIS, data)
+            code, review = check_cli(root, "check_project.py", "--phase", "delivery")
+            self.assertEqual(code, 2, review["issues"])
+            self.assertTrue(review["continue_now"])
+            self.assertIn("drive_mV=24", review["next_action"])
+            self.assertIn("2/2", review["next_action"])
+            self.assertFalse(review["final_model_ready"])
+            path = "docs/unperformed_batch_final.md"
+            code, sending = check_cli(root, "review_project.py", "--response-output", path)
+            self.assertEqual(code, 2, sending["issues"])
+            self.assertFalse(sending["final_response_written"])
+            self.assertFalse((root / path).exists())
+            self.assertIn("drive_mV=24", sending["next_action"])
+
+    def test_a_stage_update_keeps_the_feasible_comparison_in_the_current_task(self):
+        root = self.project
+        method = "用已保存的每个细胞的尖峰重新比较两轮发放分布。"
+        with restore(root, case.ANALYSIS):
+            data = case.read(root, case.ANALYSIS)
+            data["completion_review"]["decision"]["alternatives"] = [dict(method=method, feasible=True)]
+            case.dump(root, case.ANALYSIS, data)
+            code, stage = check_cli(root, "review_project.py", "--stage-report-output", "docs/remaining_spikes.md")
+            self.assertEqual(code, 2, stage["issues"])
+            self.assertEqual(stage["work_state"], "continue_required")
+            self.assertTrue(stage["stage_report_ready_to_send"] and stage["continue_now"])
+            self.assertFalse(stage["ready_to_send_final_model"])
+            self.assertIn(method, (root / "docs/remaining_spikes.md").read_text(encoding="utf-8"))
+
+    def test_zero_simulation_budget_allows_saved_data_analysis_and_respects_a_user_pause(self):
+        root = self.project
+        method = "从两轮已有尖峰逐细胞复算发放分布。"
+        with restore(root, case.ANALYSIS), tempfile.TemporaryDirectory(dir=root) as tmp:
+            evidence = (Path(tmp) / "source.json").relative_to(root).as_posix()
+            data = case.read(root, case.ANALYSIS)
+            decision = data["completion_review"]["decision"]
+            decision.update(action="stop", stop_reason="budget_exhausted", source_kind="resource_provider",
+                            source_ref=evidence, gap="两次模拟调用均已使用", recovery_condition="有新增调用额度",
+                            attempts=[dict(method="完成两轮已定运行", evidence_ref=case.FINAL + "/run.json")],
+                            alternatives=[dict(method="为新参数追加仿真", feasible=False, blocked_by="调用已用尽",
+                                               evidence_ref=evidence)], work_items=[dict(action=method, status="pending")],
+                            next_action="有新增额度后才运行新的候选。")
+            case.dump(root, evidence, dict(scope="total", limit=2, remaining=0, unit="simulator calls"))
+            case.dump(root, case.ANALYSIS, data)
+            result = case.review_project.check_review(root)
+            self.assertEqual(result["work_state"], "continue_required", result["issues"])
+            self.assertTrue(result["continue_now"])
+            self.assertIn("已有尖峰", result["next_action"])
+            decision.update(stop_reason="user_decision", source_kind="user", source_excerpt="暂停本项目",
+                            recovery_condition="研究者要求恢复", next_action=method)
+            case.dump(root, evidence, dict(role="user", content="暂停本项目。"))
+            case.dump(root, case.ANALYSIS, data)
+            paused = case.review_project.check_review(root)
+            self.assertEqual(paused["work_state"], "paused", paused["issues"])
+            self.assertFalse(paused["continue_now"])
+            self.assertFalse(paused["final_model_ready"])
+            self.assertIn("已有尖峰", paused["next_action"])
+
     def test_configured_synapses_without_actual_input_cannot_finish(self):
         root, config = case.prepare(self.folder / "inactive_synapses")
         first, old, candidate = case.run_initial(root, config)

@@ -82,6 +82,7 @@
       "next_batch": [],
       "attempts": [],
       "alternatives": [],
+      "work_items": [],
       "scientific_check_ids": []
     },
     "delivery": {

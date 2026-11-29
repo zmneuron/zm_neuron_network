@@ -129,11 +129,35 @@ def _correction_file(root, row, key):
         require(fingerprint(path) == row[key + "_sha256"], "Changed " + key + " basis")
 
 
+def _planned_computation(decision):
+    # A scheduled batch still identifies an actual correction if the old
+    # summary prematurely marked the task complete.
+    if decision.get("action") == "continue":
+        return True
+    if decision.get("action") != "complete":
+        return False
+    affected = decision.get("affected_comparison_ids") or decision.get("affected_scientific_check_ids")
+    return bool(decision.get("next_batch") or affected and any(isinstance(opt, dict) and opt.get("feasible") is True
+                                                               for opt in decision.get("alternatives", [])))
+
+
+def _batch_action(decision):
+    action = decision.get("next_action")
+    if isinstance(action, str) and action.strip():
+        from remaining_work import _classification
+        if _classification(action, action_field=True) == "pending":
+            return action
+    groups = ["、".join(f"{k}={v}" for k, v in row["parameters"].items()) for row in decision.get("next_batch", [])
+              if isinstance(row, dict) and isinstance(row.get("parameters"), dict)]
+    affected = [*decision.get("affected_comparison_ids", []), *decision.get("affected_scientific_check_ids", [])]
+    return "按原定组合 " + "，".join(groups) + " 复算" + "、".join(affected)
+
+
 def _needs_run(root, prior, capture):
     """A delivery or data-acquisition action alone has no numerical rerun."""
     completion = prior.get("completion_review", {})
     decision = completion.get("decision", {})
-    if decision.get("action") != "continue":
+    if not _planned_computation(decision):
         return False
     if any(decision.get(k) for k in ("affected_comparison_ids", "affected_scientific_check_ids", "next_batch")):
         return True
@@ -177,9 +201,10 @@ def _needs_run(root, prior, capture):
 def _proposal(root, prior, capture):
     completion = prior["completion_review"]
     decision = completion["decision"]
-    require(decision.get("action") == "continue", "The retained decision does not request a next run")
+    require(_planned_computation(decision), "The retained decision does not request a next run")
     _text(decision.get("reason"), "previous problem")
-    _text(decision.get("next_action"), "previous next_action")
+    if decision.get("action") == "continue":
+        _text(decision.get("next_action"), "previous next_action")
     causes = _ids(decision.get("attribution"), "decision.attribution")
     require(causes <= ATTRIBUTIONS, "Unknown decision attribution")
     _correction_file(root, decision, "correction")
@@ -369,7 +394,7 @@ def _selected_observations(root, history, plan, analysis):
             if hashes[key] & (inputs - declared) or hashes[key] & outputs:
                 used.append(row)
         decision = completion.get("decision", {})
-        continuing = decision.get("action") == "continue"
+        continuing = _planned_computation(decision)
         affected = set(decision.get("affected_comparison_ids", [])) if continuing else set()
         revised = version != prior.get("model_version") or (
             continuing and bool({"parameter", "mechanism"}.intersection(decision.get("attribution", []))))
@@ -683,12 +708,10 @@ def _science_rechecks(root, plan, analysis, baseline, prior, capture, slots, old
         report["pending"].append(f"batch[{i}] {key}: scientific recheck on complete new production observations")
 
 
-def check_round_followup(root, plan, analysis, baseline, comparisons):
-    """Check only the retained obligation. comparisons is check_review's recomputed map."""
-    root = Path(root).resolve()
-    report = dict(status="passed", applicable=False, issues=[], pending=[], selection_sources=[], verified=[], verified_scientific=[])
+def _numerical_followup(root, plan, analysis, baseline, history, comparisons):
+    report = dict(status="passed", applicable=False, issues=[], pending=[], remaining_work=[], selection_sources=[],
+                  verified=[], verified_scientific=[])
     try:
-        history = _history(root, plan, baseline)
         if not history:
             return report
         prior, capture = history[0]
@@ -730,7 +753,14 @@ def check_round_followup(root, plan, analysis, baseline, comparisons):
                     i, before = link.get("batch_index"), link.get("previous_comparison_id")
                     slot = _batch_slot(slots, i)
                     require(before in slot["affected_comparison_ids"], "Recheck does not identify an affected comparison")
-                measured = _scored(root, item, comparisons.get(key))
+                if comparisons is None:
+                    # For a saved round, recheck its stored score and original
+                    # CSVs with the same calculation used for a live review.
+                    score = dict(read(local(root, item["score_ref"])), historical=item.get("historical", False),
+                                 **{k: item[k] for k in ("run_ref", "axis", "dataset_ids", "targets_ref")})
+                else:
+                    score = comparisons.get(key)
+                measured = _scored(root, item, score)
                 ref, run = _check_comparison_run(root, item, plan, baseline, old_ids, causes,
                                                  slot.get("parameters", {}), measured, i if link is not None else None)
                 if independent:
@@ -752,22 +782,257 @@ def check_round_followup(root, plan, analysis, baseline, comparisons):
                     done.add((i, before))
                     report["verified"].append(dict(batch_index=i, previous_comparison_id=before,
                                                    comparison_id=key, run_ref=ref, run_id=run["run_id"],
-                                                   comparison_status=comparisons[key]["status"], rows=comparisons[key]["rows"]))
+                                                   comparison_status=score["status"], rows=score["rows"]))
             except RECORD_ERRORS as exc:
                 report["issues"].append(f"{key}: {exc}")
         for i, key in sorted(expected - done):
             report["pending"].append(f"batch[{i}] {key}: actual run and recomputed comparison")
         _science_rechecks(root, plan, analysis, baseline, prior, capture, slots, old_ids, owners, report)
+        unlinked = set()
         for i, slot in enumerate(slots):
             if (i not in owners.values() and not slot["affected_scientific_check_ids"] and
                     not any(index == i for index, _ in expected)):
+                unlinked.update(slot["affected_comparison_ids"])
                 report["pending"].append(f"batch[{i}]: link a verified development or confirmation run to this entry")
         for key in sorted(tests.keys() - tested):
             report["pending"].append(f"{key}: revised model needs new, unused independent observations")
+        report["rechecked_comparison_ids"] = sorted((set(decision.get("affected_comparison_ids", [])) | set(tests))
+            - {key for _, key in expected - done} - (tests.keys() - tested) - unlinked)
         if report["pending"] and analysis["completion_review"].get("decision", {}).get("action") == "complete":
             report["issues"].append("Declared complete before the required follow-up was computed")
     except RECORD_ERRORS as exc:
         report["issues"].append(str(exc))
+    if report["issues"]:
+        report["status"] = "failed"
+    elif report["pending"]:
+        report["status"] = "incomplete"
+    return report
+
+
+def _saved_plan(root, record, capture, newer_capture):
+    """Use this round's frozen definitions and run binding, including on resume."""
+    scope = capture.get("scope", {})
+    review = dict(scope, final_model_requested=bool(scope.get("full_model")),
+                  datasets=capture.get("datasets", []), criteria_refs=list(capture.get("criteria", {})),
+                  scientific_checks=list(scope.get("scientific_checks", {}).values()),
+                  questions=list(scope.get("questions", {}).values()))
+    binding = newer_capture.get("previous_requirements")
+    if not binding:
+        for ref in _run_refs(record):
+            context = read(local(root, ref)).get("review_context", {})
+            if context.get("plan_id") == record.get("plan_id") and context.get("requirements_ref"):
+                binding = dict(ref=context["requirements_ref"], sha256=context["requirements_sha256"])
+                break
+    if binding:
+        review.update(baseline_ref=binding["ref"], baseline_sha256=binding["sha256"])
+    if "study_design" in capture:
+        review["study_design"] = capture["study_design"]
+    return dict(plan_id=record.get("plan_id"), model_version=record.get("model_version"), mode=scope.get("mode"),
+                review_contract=capture.get("review_contract"), review=review,
+                requirements=list(scope.get("requirements", {}).values()), files={})
+
+
+def _action_key(action):
+    from remaining_work import _key
+    return _key(_text(action, "具体的后续工作"))
+
+
+def _registered_work(root, plan, record, *, historical):
+    completion = record.get("completion_review", {})
+    decision = completion.get("decision", {})
+    rows = {}
+    items = decision.get("work_items", [])
+    require(isinstance(items, list), "decision.work_items 应逐项记录后续工作")
+    for item in items:
+        require(isinstance(item, dict) and item.get("status") in {"pending", "completed", "out_of_scope"},
+                "后续工作缺少具体动作和处理状态")
+        key = _action_key(item.get("action"))
+        require(key and key not in rows, "同一轮的后续工作需分别标识：" + key)
+        rows[key] = item
+    if historical and decision.get("action") in {"complete", "stop"}:
+        # The current Markdown file may have replaced the previous report.
+        # Only recover obligations from the text actually preserved that round.
+        if completion.get("delivery") or decision.get("action") == "complete":
+            from remaining_work import inspect_remaining_work
+            saved = inspect_remaining_work(root, plan, record, read_reports=False, pause_verified=decision["action"] == "stop")
+            for action in saved["pending"]:
+                key = _action_key(action)
+                rows[key] = dict(rows.get(key, {"action": action}), status="pending")
+        for option in decision.get("alternatives", []):
+            if isinstance(option, dict) and option.get("feasible") is True:
+                action = _text(option.get("method"), "原范围内可行的后续工作")
+                rows.setdefault(_action_key(action), dict(action=action, status="pending"))
+        if decision.get("action") == "complete" and decision.get("next_batch"):
+            action = _batch_action(decision)
+            rows.setdefault(_action_key(action), dict(action=action, status="pending"))
+    return rows
+
+
+def _reading_key(reading):
+    # Only fields that change which observations enter a calculation matter.
+    from recovery_fraction import RECOVERY_FIELDS
+    fields = ("csv_ref", "column", "other_column", "unit_id", "arm", "left", "right", "expected_ids", *RECOVERY_FIELDS)
+    rule = {key: reading[key] for key in fields if key in reading}
+    rule.pop("floor_basis", None)
+    return calibration.fingerprint(dict(rule, operation=reading.get("operation", "mean"), where=reading.get("where", {})))
+
+
+def _comparison_readings(root, row):
+    from review_project import json_value
+    values = json_value(root, row["measurements_ref"])
+    return {key: _reading_key(value["source"]) for key, value in values.get("measurements", values).items()
+            if isinstance(value, dict) and value.get("source")}
+
+
+def _new_readout(root, item, record, earlier):
+    """A renamed already-reported comparison is not a new analysis of old data."""
+    comp = record["completion_review"]
+    if "reading" in item:
+        key = _reading_key(item["reading"])
+    else:
+        target = item.get("target_id")
+        row = _index(comp.get("comparisons", []), "comparison")[item["comparison_id"]]
+        actual = _comparison_readings(root, row)
+        readings = {actual[target]} if target else set(actual.values())
+        if not readings:
+            return False
+    for old, _ in earlier:
+        before = old.get("completion_review", {})
+        if "reading" in item:
+            claims = list(before.get("delivery", {}).get("claims", []))
+            claims.extend(w["reading"] for w in before.get("decision", {}).get("work_items", [])
+                          if w.get("status") == "completed" and w.get("reading"))
+            if any(_reading_key(c) == key for c in claims):
+                return False
+        for former in before.get("comparisons", []):
+            used = set(_comparison_readings(root, former).values())
+            if "reading" in item:
+                if key in used:
+                    return False
+            elif set(row["dataset_ids"]) == set(former["dataset_ids"]) and readings <= used:
+                return False
+    return True
+
+
+def _matches_work(root, proposed, result, record, earlier):
+    if "comparison_id" in proposed:
+        return (result.get("comparison_id") == proposed["comparison_id"] and
+                (not proposed.get("target_id") or proposed["target_id"] == result.get("target_id"))
+                and _new_readout(root, result, record, earlier))
+    if "reading" in proposed:
+        actual = result.get("reading", {})
+        return bool(actual) and all(actual.get(k) == v for k, v in proposed["reading"].items()
+                                    if k not in {"value", "format", "text"})
+    return _new_readout(root, result, record, earlier)
+
+
+def _batch_work(item, decision):
+    if not _planned_computation(decision) or not any(decision.get(k) for k in
+            ("next_batch", "affected_comparison_ids", "affected_scientific_check_ids")):
+        return None
+    if item.get("comparison_id") in decision.get("affected_comparison_ids", []):
+        return "comparison"
+    if not item.get("reading") and not item.get("comparison_id"):
+        next_action = _batch_action(decision) if decision.get("action") == "complete" else decision.get("next_action")
+        if next_action and _action_key(item["action"]) == _action_key(next_action):
+            return "batch"
+    return None
+
+
+def _retained_work(root, plan, analysis, baseline, history, comparisons, current):
+    """Replay just the explicitly identified work, in the order it was recorded."""
+    rounds = [*reversed(history), (analysis, baseline)]
+    current_round = len(rounds) - 1
+    pending = {}
+    for i, (record, capture) in enumerate(rounds):
+        live = i == current_round
+        comp = record.get("completion_review", {})
+        decision = comp.get("decision", {})
+        if not pending and not decision.get("work_items") and (live or
+                decision.get("action") not in {"complete", "stop"} or
+                not (comp.get("delivery") or decision.get("alternatives") or decision.get("next_batch")
+                     or decision.get("action") == "complete" and decision.get("next_action"))):
+            continue
+        round_plan = plan if live else _saved_plan(root, record, capture, rounds[i + 1][1])
+        rows = _registered_work(root, round_plan, record, historical=not live)
+        checked_batches = {}
+        for key, (proposed, start) in list(pending.items()):
+            old_decision = rounds[start][0]["completion_review"]["decision"]
+            binding = _batch_work(proposed, old_decision)
+            if not binding:
+                continue
+            if live and start == i - 1:
+                numbers = current
+            elif comp.get("comparisons") or comp.get("scientific_checks"):
+                if start not in checked_batches:
+                    checked_batches[start] = _numerical_followup(root, round_plan, record, capture,
+                        list(reversed(rounds[:start + 1])), comparisons if live else None)
+                numbers = checked_batches[start]
+            else:
+                continue
+            if (binding == "batch" and numbers["applicable"] and numbers["status"] == "passed" or
+                    binding == "comparison" and proposed["comparison_id"] in numbers.get("rechecked_comparison_ids", [])):
+                del pending[key]
+
+        # A named, newly measured comparison can close its work directly from
+        # the normal analysis. No second written completion declaration is needed.
+        reported = _index(comp.get("comparisons", []), "comparison")
+        for key, (proposed, start) in pending.items():
+            if key not in rows and proposed.get("comparison_id") in reported and not _batch_work(
+                    proposed, rounds[start][0]["completion_review"]["decision"]):
+                rows[key] = dict(proposed, status="completed")
+        used_results = set()
+        for key, item in rows.items():
+            if item["status"] == "pending":
+                if not live:
+                    pending.setdefault(key, (item, i))
+                continue
+            if item["status"] != "completed" or live and key not in pending:
+                continue
+            entry = pending.get(key)
+            # An ordinary reading cannot stand in for an explicitly scheduled
+            # parameter change or a mechanism/control recheck.
+            if entry and _batch_work(entry[0], rounds[entry[1]][0]["completion_review"]["decision"]):
+                continue
+            try:
+                from remaining_work import verify_completed_item
+                result = verify_completed_item(root, round_plan, record, item, comparisons=comparisons if live else None)
+                require(not entry or _matches_work(root, entry[0], result, record, rounds[:entry[1] + 1]),
+                        "当前读数未对应这项工作，或已在提出修正之前报告")
+                readings = result.get("verified_readings", [result.get("reading")])
+                source = frozenset(_reading_key(r) for r in readings)
+                require(source not in used_results, "同一项结果已用于另一项后续工作")
+                used_results.add(source)
+                pending.pop(key, None)
+            except RECORD_ERRORS as exc:
+                if live:
+                    current["issues"].append(f"{item['action']}：{exc}")
+                else:
+                    pending.setdefault(key, (item, i))
+    return [item["action"] for item, _ in pending.values()]
+
+
+def check_round_followup(root, plan, analysis, baseline, comparisons):
+    """Read saved rounds and compare each open action with its actual result."""
+    root = Path(root).resolve()
+    try:
+        history = _history(root, plan, baseline)
+    except RECORD_ERRORS as exc:
+        report = _numerical_followup(root, plan, analysis, baseline, [], comparisons)
+        report.update(status="failed", issues=[str(exc)])
+        return report
+    report = _numerical_followup(root, plan, analysis, baseline, history, comparisons)
+    if history:
+        try:
+            remaining = _retained_work(root, plan, analysis, baseline, history, comparisons, report)
+            report["remaining_work"] = remaining
+            report["pending"].extend(work for work in remaining if work not in report["pending"])
+            if remaining:
+                report["applicable"] = True
+                if analysis.get("completion_review", {}).get("decision", {}).get("action") == "complete":
+                    report["issues"].append("原任务中已提出的后续工作尚缺对应结果：" + "、".join(remaining))
+        except RECORD_ERRORS as exc:
+            report["issues"].append(str(exc))
     if report["issues"]:
         report["status"] = "failed"
     elif report["pending"]:

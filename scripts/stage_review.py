@@ -141,6 +141,11 @@ def summarize(report, structure=None):
             response = dict(status="failed", issues=response_errors)
     comparisons = [("calibration", calibration),
                    ("independent_evaluation", axes.get("independent_evaluation", {})), ("final_evidence", evidence)]
+    work = checks.get("remaining_work", {})
+    delivery_checks = [("scientific_answer", axes.get("scientific_answer", {})), ("delivery", delivery),
+                       ("reproduction", checks.get("reproduction", {})), ("response_file", response)]
+    if work:
+        delivery_checks.append(("remaining_work", dict(work, pending=work.get("pending", []) + work.get("unclassified", []))))
     stages = [
         _row("问题与范围", [("design", checks.get("study_design", {})),
                          ("original_scope", {"status": "passed"} if needed is not None else {})],
@@ -154,8 +159,7 @@ def summarize(report, structure=None):
              "对照原运行核实方法、参数与报告是否一致。补正说明或重算错误的读数；改变输入、实现或已执行配置时重跑受影响部分。"),
         _row("校准与独立检验", comparisons,
              "从实际读数定位失配，执行下一项有判别力的修正，再复核同一版本的全部必需指标与留出检验。"),
-        _row("结论与交付", [("scientific_answer", axes.get("scientific_answer", {})), ("delivery", delivery),
-                         ("reproduction", checks.get("reproduction", {})), ("response_file", response)],
+        _row("结论与交付", delivery_checks,
              "从每条主结论返回采用运行和原始记录复算，核对适用范围、图文、复现命令和待发送文件。"),
     ]
     suggested = next((row["on_gap"] + " " + row["gaps"][0] for row in stages if row["status"] == "failed"), None)
@@ -167,6 +171,8 @@ def summarize(report, structure=None):
         state = ("repair_required" if report["issues"] else "awaiting_implementation"
                  if checkpoint == "start" and report["status"] == "passed" else "continue_required")
         report["work_state"] = state
+    actions = work.get("pending", [])
+    undecided = work.get("unclassified", [])
     build_errors = stages[3]["gaps"]
     needs_build_repair = (impl.get("status") == "failed" and build_errors and
                           state in {"continue_required", "resume_required", "awaiting_delivery"})
@@ -184,13 +190,22 @@ def summarize(report, structure=None):
             action += "恢复后：" + report["next_action"]
     elif state in {"paused", "scientific_failure"}:
         action = report.get("next_action") or "保留原目标、实际尝试、已核实的限制和可恢复条件。"
-    elif state == "repair_required" and checks.get("stop_decision", {}).get("issues"):
-        reason = checks["stop_decision"]["issues"][0]
-        action = "核对这项尚未成立的停止依据，并在原授权内执行仍可行的比较：" + reason
     elif needs_build_repair:
         action = "执行下一批前先核对并修复影响读数的构建问题：" + build_errors[0]
         if report.get("next_action"):
             action += "。已有的下一项比较：" + report["next_action"]
+    elif actions:
+        action = actions[0]
+        original = report.get("next_action")
+        if isinstance(original, str) and original.strip().rstrip("。.!！") == action.strip().rstrip("。.!！"):
+            action = original
+        if actions[0] in work.get("needs_data", []):
+            action = "核实已有来源能否提供所需的独立记录及访问条件。尚待验证的工作为“" + actions[0] + "”"
+    elif undecided:
+        action = "对照原问题及可用数据核实这句话。属于本轮的工作就直接执行。原文为“" + undecided[0] + "”"
+    elif state == "repair_required" and checks.get("stop_decision", {}).get("issues"):
+        reason = checks["stop_decision"]["issues"][0]
+        action = "核对这项尚未成立的停止依据，并在原授权内执行仍可行的比较：" + reason
     elif state == "repair_required" and suggested:
         action = suggested
     elif state == "repair_required" and report["issues"]:
@@ -209,6 +224,8 @@ def summarize(report, structure=None):
     else:
         action = "核对已有运行和剩余预算，执行第一项缺失的必需比较，保存实际结果后重新复核。"
     report["next_action"] = action
+    report["continue_now"] = (state not in {"paused", "scientific_failure", "legacy_not_reviewed"}
+                              and (state != "final_model" or not report.get("ready_to_send_final_model")))
     remaining = [dict(id=key, description=descriptions.get(key), status=rows.get(key, {}).get("status", "not_verified"))
                  for key in (needed if needed is not None else descriptions) if key not in verified]
     report["stage_review"] = dict(stages=stages, requirement_coverage=coverage, biological_precision=precision,

@@ -31,6 +31,22 @@ class StageReviewTests(unittest.TestCase):
         self.assertFalse(result["stage_review"]["biological_precision"])
         self.assertTrue(result["next_action"])
 
+    def test_verified_absent_cohort_defers_only_the_comparison_that_needs_it(self):
+        from review_project import _remaining_work
+        new_data = "跨动物验证仍需新增独立队列"
+        analysis_task = "用现有记录复算逐细胞发放率。"
+        plan = dict(mode="build", review=dict(questions=[dict(id="Q1", required=True, text="检验模型能否跨动物泛化。")]))
+        decision = dict(action="stop", stop_reason="missing_data", dataset_ids=["future_animals"],
+                        work_items=[dict(action=new_data, status="pending", dataset_id="future_animals"),
+                                    dict(action=analysis_task, status="pending")])
+        analysis = dict(completion_review=dict(decision=decision))
+        for verified in (False, True):
+            with self.subTest(verified=verified):
+                report = _remaining_work(Path.cwd(), plan, analysis, {}, {}, stop_verified=verified)
+                self.assertEqual(report["pending"][0], analysis_task)
+                self.assertEqual(new_data in report["pending"], not verified)
+                self.assertEqual(new_data in report.get("waiting", []), verified)
+
     def test_repair_points_to_the_fault_even_when_old_decision_says_write_report(self):
         result = dict(full_model_task=True, checkpoint="delivery", status="failed", issues=["model unit mismatch"],
                       work_state="repair_required", next_action="write final report", checks={})

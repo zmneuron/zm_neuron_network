@@ -176,6 +176,174 @@ class RoundTests(unittest.TestCase):
         plan["review"]["baseline_ref"] = "docs/start3.json"
         self.capture(plan)
 
+    def preserve_current_round(self):
+        # A full-model capture records both bindings even when this round only
+        # reanalyzed earlier observations and made no new simulation.
+        previous_capture = self.plan["review"]["baseline_ref"]
+        self.analysis["completion_review"]["budget"] = dict(consumed=1, unit="simulator calls")
+        self.save("docs/middle-analysis.json", self.analysis)
+        plan = copy.deepcopy(self.plan)
+        plan["review"].update(previous_analysis_ref="docs/middle-analysis.json", baseline_ref="docs/later.json")
+        self.capture(plan)
+        self.baseline["previous_requirements"] = dict(ref=previous_capture, sha256=fingerprint(self.root / previous_capture))
+        self.save("docs/later.json", self.baseline)
+        self.plan["review"]["baseline_sha256"] = fingerprint(self.root / "docs/later.json")
+        self.save("docs/task_plan.json", self.plan)
+        self.analysis = dict(plan_id="test", model_version="v1", runs=[], completion_review={})
+
+    def adopt_original(self):
+        self.analysis["completion_review"]["final_model"] = dict(run_ref="results/old/run.json")
+        self.analysis["runs"] = [dict(record="results/old/run.json")]
+
+    def test_each_retained_action_needs_its_own_reading_even_after_an_omitted_round(self):
+        self.rounds(causes=(), affected=(), gains=(), include_fit=False)
+        source = dict(run_ref="results/old/run.json", csv_ref="results/old/trace.csv", column="value", operation="mean")
+        first = dict(action="按已有数据复算第一个时间点的响应", status="pending", reading=dict(source, where={"tick": 0}))
+        last = dict(action="按已有数据复算最后一个时间点的响应", status="pending", reading=dict(source, where={"tick": 3}))
+        self.previous["completion_review"]["decision"] = dict(action="continue", reason="两个时段尚未分别取数。",
+            next_action=first["action"], work_items=[first, last])
+        self.next_capture()
+        with patch("round_followup.subprocess.run", side_effect=AssertionError("review launched a simulation")):
+            resumed = check_round_followup(self.root, self.plan, {"runs": [], "completion_review": {}}, self.baseline, {})
+            self.assertEqual(resumed["remaining_work"], [first["action"], last["action"]])
+            self.adopt_original()
+            done = dict(first, status="completed", reading=dict(first["reading"], value=1))
+            self.analysis["completion_review"]["decision"] = dict(action="continue", work_items=[done])
+            self.assertEqual(self.report()["remaining_work"], [last["action"]])
+            self.preserve_current_round()
+            self.assertEqual(self.report()["remaining_work"], [last["action"]])
+            self.adopt_original()
+            self.analysis["completion_review"]["decision"] = dict(action="complete", work_items=[
+                dict(last, status="out_of_scope", reason="放到另一项研究")])
+            self.assertEqual(self.report()["remaining_work"], [last["action"]])
+            self.assertEqual(self.report()["status"], "failed")
+            self.analysis["completion_review"]["decision"]["work_items"] = [dict(done, action=last["action"])]
+            self.assertEqual(self.report()["remaining_work"], [last["action"]])
+            self.analysis["completion_review"]["decision"]["work_items"] = [
+                dict(last, status="completed", reading=dict(last["reading"], value=4))]
+            finished = self.report()
+            self.assertEqual((finished["status"], finished["remaining_work"]), ("passed", []), finished)
+        self.assertEqual(list((self.root / "results").rglob("run.json")), [self.root / "results/old/run.json"])
+
+    def test_relabeling_an_earlier_comparison_cannot_complete_a_new_analysis(self):
+        self.rounds(causes=(), affected=(), gains=(), terminal=True)
+        original = dict(action="根据已有轨迹比较晚期响应", status="pending")
+        fixed = dict(action="核对另行登记的对照比较", status="pending", comparison_id="unrelated-control")
+        self.previous["completion_review"]["decision"].update(work_items=[original, fixed])
+        self.next_capture()
+        self.adopt_original()
+        renamed = self.comparison("old", "new-name", "fit")
+        self.analysis["completion_review"].update(comparisons=[renamed], decision=dict(action="complete", work_items=[
+            dict(w, status="completed", comparison_id="new-name") for w in [original, fixed]]))
+        report = self.report({"new-name": self.score(renamed)})
+        self.assertEqual(report["remaining_work"], [original["action"], fixed["action"]])
+        self.assertEqual(report["status"], "failed")
+        # A new extraction from the same simulation is sufficient for the
+        # first question. The other, distinct control still needs a result.
+        late = dict(run_ref="results/old/run.json", csv_ref="results/old/trace.csv", column="value", operation="mean",
+                    where={"tick": 3}, value=4)
+        self.analysis["completion_review"]["decision"] = dict(action="continue", work_items=[dict(original, status="completed", reading=late)])
+        report = self.report({"new-name": self.score(renamed)})
+        self.assertEqual(report["remaining_work"], [fixed["action"]], report)
+
+    def test_premature_complete_keeps_its_batch_and_separate_feasible_method(self):
+        self.rounds(gains=(2, 3))
+        decision = self.previous["completion_review"]["decision"]
+        proposed = decision["next_action"]
+        other = "从已记录的轨迹复算峰值时间"
+        decision.update(action="complete", alternatives=[dict(method=other, feasible=True)])
+        self.next_capture()
+        self.assertCountEqual(self.report()["remaining_work"], [proposed, other])
+        rows, scores = [], {}
+        for i, gain in enumerate((2, 3)):
+            folder = "updated" + str(i)
+            config = f"data/{folder}.json"
+            self.save(config, dict(self.base_config, gain=gain))
+            execute_followup(self.root, f"results/{folder}/run.json", batch_index=i, command=self.command(folder, config))
+            row = self.comparison(folder, folder, "fit", previous="fit", batch=i)
+            rows.append(row)
+            self.analysis["completion_review"]["comparisons"] = rows
+            scores[folder] = self.score(row)
+            self.assertEqual(proposed in self.report(scores)["remaining_work"], i == 0)
+        self.assertEqual(self.report(scores)["remaining_work"], [other])
+        self.analysis["completion_review"]["decision"] = dict(action="stop", stop_reason="missing_data",
+            next_action="取得所需外部材料后补做独立检验")
+        self.preserve_current_round()
+        self.assertEqual(self.report()["remaining_work"], [other])
+
+    def test_saved_draft_retains_available_analysis_but_neither_a_new_cohort_nor_a_later_report(self):
+        # This is the capture shape for a full study that did no extra work
+        # after a prematurely closed write-up. Its original simulation is not
+        # needed to recognize a stated action during read-only resume.
+        old_capture = dict(plan_id="test", scope=dict(mode="build", full_model=True), datasets=[])
+        self.save("docs/original.json", old_capture)
+        available = "仍需用现有轨迹按时段重新计算平均响应"
+        self.previous = dict(plan_id="test", model_version="v1", runs=[], completion_review=dict(
+            decision=dict(action="complete", next_action="归档报告"),
+            delivery=dict(report_ref="docs/report.md", parts=[dict(report_excerpt=available + "。")],
+                          response_text="未来临床研究需要新招募队列。")))
+        self.save(self.prior_ref, self.previous)
+        current = dict(plan_id="test", scope=dict(mode="build", full_model=True), datasets=[],
+            previous_analysis=dict(ref=self.prior_ref, sha256=fingerprint(self.root / self.prior_ref)),
+            previous_requirements=dict(ref="docs/original.json", sha256=fingerprint(self.root / "docs/original.json")))
+        self.save("docs/current-capture.json", current)
+        self.plan = dict(plan_id="test", model_version="v1", mode="build", files=dict(analysis="docs/current.json"),
+            review=dict(baseline_ref="docs/current-capture.json", baseline_sha256=fingerprint(self.root / "docs/current-capture.json"),
+                        datasets=[], previous_analysis_ref=self.prior_ref))
+        (self.root / "docs/report.md").write_text("仍需用现有数据分析另一项未曾委托的指标。", encoding="utf-8")
+        report = check_round_followup(self.root, self.plan, dict(runs=[], completion_review={}), current, {})
+        self.assertEqual(report["remaining_work"], [available], report)
+
+    def test_new_named_comparison_of_the_original_run_can_complete_a_negative_prediction(self):
+        self.rounds(affected=(), causes=(), gains=(), held=True, include_fit=False, independent_goal="test_prediction")
+        wanted = dict(action="用既定留出数据检验冻结预测", status="pending", comparison_id="held-confirmation")
+        self.previous["completion_review"].update(comparisons=[], axes={}, decision=dict(
+            action="continue", reason="尚未作留出比较", next_action=wanted["action"], work_items=[wanted]))
+        self.next_capture()
+        self.adopt_original()
+        row = self.comparison("old", "held-confirmation", "held")
+        self.analysis["completion_review"].update(comparisons=[row], decision=dict(action="complete"))
+        score = self.score(row)
+        self.assertEqual(score["status"], "infeasible")
+        result = self.report({row["id"]: score})
+        self.assertEqual((result["status"], result["remaining_work"]), ("passed", []), result)
+        self.assertEqual(len(list((self.root / "results").rglob("run.json"))), 1)
+
+    def test_unavailable_external_data_does_not_discharge_a_separate_local_reading(self):
+        self.rounds(affected=(), causes=(), gains=(), include_fit=False)
+        local_action = dict(action="从已有表复算平均响应", status="pending", reading=dict(
+            run_ref="results/old/run.json", csv_ref="results/old/trace.csv", column="value", operation="mean"))
+        external = "取得登记队列的原始测量"
+        self.previous["completion_review"]["decision"] = dict(action="continue", next_action=local_action["action"],
+            work_items=[local_action, dict(action=external, status="pending")])
+        self.next_capture()
+        source = "data/provider-status.json"
+        self.save(source, dict(resource="cohort-data", request_id="cohort-request", status_code=403))
+        pause = dict(action="stop", stop_reason="missing_data", source_kind="data_provider", source_ref=source,
+                     next_action=external, gap="需要原始测量", recovery_condition="提供方开放登记队列",
+                     attempts=[dict(method="向提供方申请文件", evidence_ref=source)],
+                     alternatives=[dict(method=external, feasible=False, blocked_by="提供方拒绝访问", evidence_ref=source)])
+        self.assertEqual(review_project._external_pause(self.root, pause, {}, set())["status_code"], 403)
+        self.analysis["completion_review"]["decision"] = pause
+        self.assertEqual(self.report()["remaining_work"], [local_action["action"], external])
+        self.adopt_original()
+        pause["work_items"] = [dict(local_action, status="completed", reading=dict(local_action["reading"], value=2.5))]
+        result = self.report()
+        self.assertEqual((result["status"], result["remaining_work"]), ("incomplete", [external]), result)
+
+    def test_premature_complete_without_next_action_preserves_the_actual_parameters(self):
+        self.rounds(gains=(2,))
+        decision = self.previous["completion_review"]["decision"]
+        decision["action"] = "complete"
+        del decision["next_action"]
+        self.next_capture()
+        self.assertIn("gain=2", " ".join(self.report()["remaining_work"]))
+        self.native("new", dict(self.base_config, gain=2))
+        row = self.comparison("new", "correction", "fit", previous="fit")
+        self.analysis["completion_review"].update(comparisons=[row], decision=dict(action="complete"))
+        result = self.report({row["id"]: self.score(row)})
+        self.assertEqual((result["status"], result["remaining_work"]), ("passed", []), result)
+
     def test_read_only_no_history_pending_and_false_completion(self):
         self.rounds()
         with patch("round_followup.subprocess.run", side_effect=AssertionError("read-only review launched a command")):
