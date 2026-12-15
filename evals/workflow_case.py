@@ -213,8 +213,12 @@ def describe(root, run_id, version="m1"):
                      "code_ref": "model/network/build.py", "rationale": "Synthetic software test parameter; not a biological measurement"})
     with (root / "docs/research/parameter_mapping.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(rows)
-    projections = {a+"_to_"+b: {"source": a, "target": b, "weight_path": "/weight_"+a, "delay_path": "/dt_ms"} for a in "EI" for b in "EI"}
-    dump(root, "docs/network_checks.json", {"cells": {"path": source+"cells.csv", "populations": {"E": "/n_E", "I": "/n_I"}, "coordinate_unit": "um", "coordinate_bounds": {a: "/"+a for a in "xyz"}},
+    projections = {a+"_to_"+b: {"source": a, "target": b, "weight_path": "/weight_"+a, "delay_path": "/dt_ms",
+                                     "probability_path": "/p"} for a in "EI" for b in "EI"}
+    dump(root, "docs/network_checks.json", {"cells": {"path": source+"cells.csv", "populations": {"E": "/n_E", "I": "/n_I"},
+                                          "total_count_path": "/n",
+                                          "runtime_parameters": {"tau_ms": ["E", "I"], "threshold_mV": ["E", "I"]},
+                                          "coordinate_unit": "um", "coordinate_bounds": {a: "/"+a for a in "xyz"}},
                                           "connections": {"path": source+"connections.csv", "weight_unit": "mV", "delay_unit": "ms", "allow_self": False, "allow_multiple": False, "projections": projections}})
     runtime = {"schema_version": 1, "run_id": simulation_id, "config_sha256": sha(root, "model/config/model.json"),
                "code_sha256": {name: sha(root, name) for name in model_code}, "check_ref": source+"model_check.json", "parameters": [],

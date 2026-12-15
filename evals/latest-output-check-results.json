@@ -3,18 +3,18 @@
   "tests_run": 49,
   "failures": 0,
   "errors": 0,
-  "time_utc": "2026-12-15T09:07:33.559581+00:00",
+  "time_utc": "2026-12-15T10:39:33.214876+00:00",
   "command": [
     "python",
     "evals/test_check_outputs.py",
     "--report",
-    "../../results/corrected-output-check.json"
+    "../../results/accurate-output-check.json"
   ],
   "python": "3.13.5",
   "script_sha256": "c2124e3278ecd9b5387127556a50614379857fb2bbce520ae509acaa04e23d8a",
   "test_sha256": "a0e6b14e9f66e683f95234c0cc828ecd52611abe45db7075612f24722a73785f",
   "dependencies_sha256": {
-    "scripts/check_records.py": "d94088981dde06d61bc1b079a79ab64cf8e9fd69915e79b4d2937c85b67a89e1",
+    "scripts/check_records.py": "ce52a49bb1bed785b35e8e99cdc88e584c5c71fc9268c3db86300fb61619eee9",
     "evals/record_fixture.py": "89c4674de9c0886a977ba42ef1d1878aaa0f4bba33b1540c53ab3893db5fe8e1",
     "assets/analysis_manifest.json": "3662b69b0d103145dc3f3f098839280d68967986e687396788ef8861625aabac"
   },

@@ -153,6 +153,38 @@ class JointSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "repeats"):
             self.design()
 
+    def test_dimensioned_rc_grid_including_an_original_and_24_candidates(self):
+        self.grid["units"] = {"/R": "MΩ", "/C": "pF", "/tau": "ms", "/gain": "1"}
+        formula = {"operation": "product", "operands": ["/R", "/C"]}
+        self.grid["derived"] = {"/tau": formula}
+        for ref, cfg in self.configs.items():
+            cfg.update(tau=cfg["R"] * cfg["C"] / 1000)
+            fixture.dump(self.root, ref, cfg)
+        self.assertEqual(self.design()["units"]["/tau"], "ms")
+        formula["operands"].append(0.001)
+        with self.assertRaisesRegex(ValueError, "派生量与方程"):
+            self.design()
+        formula["operands"].pop()
+        self.configs["cfg/p23.json"]["tau"] *= 1000
+        with self.assertRaisesRegex(ValueError, "cfg/p23.json"):
+            self.design()
+        self.grid["units"]["/tau"] = "mV"
+        with self.assertRaisesRegex(ValueError, "Incompatible dimensions"):
+            self.design()
+        self.grid["units"].pop("/C")
+        with self.assertRaisesRegex(ValueError, "物理单位"):
+            self.design()
+
+    def test_derived_axis_and_rounded_count_cannot_pass(self):
+        self.grid["derived"] = {"/R": {"operation": "product", "operands": ["/C", "/gain"]}}
+        with self.assertRaisesRegex(ValueError, "独立取值"):
+            self.design()
+        self.grid.pop("derived")
+        self.grid["units"] = {"/R": "count", "/C": "pF", "/gain": "1"}
+        self.axes["/R"][-1] = 250.0000000001
+        with self.assertRaisesRegex(ValueError, "count"):
+            self.design()
+
     def test_derived_values_follow_the_equation_and_structure_is_fixed(self):
         self.grid["derived"] = {"/tau":{"operation":"product", "operands":["/R","/C",0.001]}}
         for ref, cfg in self.configs.items():

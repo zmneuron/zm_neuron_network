@@ -189,6 +189,19 @@ def finite(value):
         return False
 
 
+def event_tick(value, step, quantity):
+    """Recover an integer grid index from a timestamp exported as text.
+
+    Permit at most a millionth of one step of clock roundoff. Never move
+    a positive event to time zero or round a fractional delay to a step.
+    """
+    ratio = value / step
+    require(finite(ratio) and 0 <= ratio < 2**52 and (value == 0 or round(ratio) > 0)
+            and abs(ratio - round(ratio)) <= 1e-6,
+            f"{quantity} 不在固定时间网格上 ({value} ms)")
+    return round(ratio)
+
+
 def same_readout(actual, recorded):
     """Compare recomputed values, not biological acceptance intervals.
 
@@ -216,6 +229,20 @@ def pointer_tokens(path):
     require(isinstance(path, str) and path.startswith("/"), f"Config path must be a JSON pointer: {path!r}")
     require(not re.search(r"~(?![01])", path), f"Invalid JSON pointer escape in {path!r}")
     return [token.replace("~1", "/").replace("~0", "~") for token in path[1:].split("/")]
+
+
+def pointer(config, path):
+    value = config
+    for token in pointer_tokens(path):
+        if isinstance(value, list):
+            if not token.isascii() or not token.isdigit() or str(int(token)) != token:
+                raise ValueError(f"Invalid array index in {path}")
+            value = value[int(token)]
+        else:
+            if not isinstance(value, dict):
+                raise ValueError(f"Cannot descend into scalar field in {path}")
+            value = value[token]
+    return value
 
 
 def same_structure(left, right):
@@ -458,6 +485,51 @@ def _check_formal_requirements(root, plan, saved):
                     f"Original simulation scope changed: {field}")
 
 
+def circuit_design(root, plan):
+    """Preserve the declared tests, excluding run-specific output locations.
+
+    The same constraints can be applied to several authorized configurations.
+    Paths of the actual exports are verified against each execution separately.
+    """
+    files = plan.get("files", {})
+    path = files.get("network") if isinstance(files, dict) else None
+    if not path:
+        return None
+    require(isinstance(path, str) and (root / path).resolve().is_relative_to(root),
+            "A network specification must be local to the project")
+    design = {"network": path}
+    if not (root / path).exists():
+        return design
+    spec = read(local(root, path))
+    require(isinstance(spec, dict) and isinstance(spec.get("cells"), dict),
+            "Declare the exported cells and population sizes in the circuit specification")
+    for section, outputs in (("cells", ("path",)), ("connections", ("path",)),
+                             ("stimulus", ("run_id", "records")),
+                             ("synapse_replay", ("run_id", "spikes", "traces")),
+                             ("membrane_balance", ("run_id", "records")),
+                             ("solver_accuracy", ("runs",))):
+        if section in spec:
+            row = spec[section]
+            require(isinstance(row, dict), f"Circuit section must be an object: {section}")
+            design[section] = {k: v for k, v in row.items() if k not in outputs}
+            if section == "solver_accuracy" and "runs" in row:
+                require(isinstance(row["runs"], list), "求解比较须登记各档运行")
+                design["solver_run_count"] = len(row["runs"])
+    return design
+
+
+def check_circuit_design(root, plan, saved):
+    original = saved.get("circuit_design")
+    if original is None:
+        return
+    declared = circuit_design(root, plan)
+    # A plan may name the future export specification before it is produced.
+    # When its rules already existed, a later run cannot silently discard them.
+    require(declared is not None and all(
+        key in declared and same_structure(declared[key], value) for key, value in original.items()),
+        "当前网络的组成、连接、刺激或数值误差判据与登记方案不一致。请保留原要求并在新一轮说明变更。")
+
+
 def check_captured_design(plan, saved, full_model):
     """Keep the original questions and choices; a pending minor decision may gain an answer."""
     current = plan.get("review", {}).get("study_design")
@@ -527,6 +599,7 @@ def _pre_run_review(root, model_version, stage):
             "Save and check current requirements before starting the run")
     saved = read(capture)
     check_captured_design(plan, saved, full_model)
+    check_circuit_design(root, plan, saved)
     require(saved.get("review_contract") == "zm-neuron-review/2" and saved.get("plan_id") == plan.get("plan_id"),
             "Run requirements belong to another plan or review version")
     captured = datetime.fromisoformat(saved["captured_at_utc"])

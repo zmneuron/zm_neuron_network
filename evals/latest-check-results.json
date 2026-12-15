@@ -1,5 +1,5 @@
 {
-  "executed_utc": "2026-12-15T09:07:28.259823+00:00",
+  "executed_utc": "2026-12-15T10:39:28.569444+00:00",
   "command": [
     "python",
     "-B",
@@ -7,15 +7,21 @@
     "utf8",
     "evals/test_check_model.py",
     "--report",
-    "../../results/corrected-check.json"
+    "../../results/accurate-check.json"
   ],
   "working_directory": "<skill_dir>",
   "python": "3.13.5",
-  "checker_sha256": "5a71ba9fc4b5c5b0209ad3cc7b73adaea95608cddd262c562e5c25c33de71ec0",
-  "test_runner_sha256": "8dc41dd19efceeb0417d098bc457d03a829e487dc9f2bff5cdf5547cea6c9bc0",
+  "checker_sha256": "6ef7749564958dcfe416e7f2f052dd88dcb782dac06da7db91bd002c4f8743d7",
+  "test_runner_sha256": "371af58c547840069a0d26b3582b8b01db8b29fd52546a52a3f92655e9cf72d2",
   "parameter_template_sha256": "2f8ea8165cc8bde0c1e82d789c38c129c773463e320b290a8c63ee136602076d",
   "dependencies_sha256": {
-    "scripts/check_records.py": "d94088981dde06d61bc1b079a79ab64cf8e9fd69915e79b4d2937c85b67a89e1"
+    "scripts/check_records.py": "ce52a49bb1bed785b35e8e99cdc88e584c5c71fc9268c3db86300fb61619eee9",
+    "scripts/physical_units.py": "cc91af49b318bc6df6d6f69b3382503759dca24b017c28d00f53a5192c3cc83f",
+    "scripts/network_accuracy.py": "b7b5ce52150d70d80c6d0bba65fa60e426279b8db1086e24fa3d1ef88f3db59c",
+    "scripts/stimulus_accuracy.py": "e85b6702ea75c7a7475aaa3ec5d9785d03a4db1a6a3aeea4013aac0450dae9a7",
+    "scripts/solver_accuracy.py": "08f6bfecded2b7b21e7081dc82764656a018c90e004d329c3bbb6fdd3ae61048",
+    "scripts/synaptic_response.py": "9e87d26ee44aa484cc5df82c932b4f8fc2bc38dfef910b373c85d03fabafa011",
+    "scripts/membrane_balance.py": "0a02a4526386a678ef1fd1123c001f83682dc87c851b5437ab86d9fa2925e71c"
   },
   "scope": "Synthetic checks of parameter mapping, exported network and CLI; not biological or independent agent evaluation",
   "status": "passed",

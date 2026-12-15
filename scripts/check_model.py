@@ -10,29 +10,20 @@ import sys
 import csv
 import json
 import math
-from collections import Counter
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_records import (checked_files, csv_records, finite, fingerprint, local,
-                           parse_json, pointer_tokens, verify_check)
+from check_records import (checked_files, csv_number, csv_records, finite, fingerprint, local,
+                           parse_json, pointer, pointer_tokens, verify_check)
 
 
-UNITS = {
-    "1": ("dimensionless", 1.0), "count": ("count", 1.0),
-    "s": ("time", 1.0), "ms": ("time", 1e-3), "us": ("time", 1e-6),
-    "m": ("length", 1.0), "cm": ("length", 1e-2), "mm": ("length", 1e-3), "um": ("length", 1e-6),
-    "rad": ("angle", 1.0), "deg": ("angle", math.pi / 180),
-    "V": ("voltage", 1.0), "mV": ("voltage", 1e-3), "uV": ("voltage", 1e-6),
-    "A": ("current", 1.0), "nA": ("current", 1e-9), "pA": ("current", 1e-12),
-    "S": ("conductance", 1.0), "uS": ("conductance", 1e-6), "nS": ("conductance", 1e-9),
-    "pS": ("conductance", 1e-12), "F": ("capacitance", 1.0),
-    "uF": ("capacitance", 1e-6), "nF": ("capacitance", 1e-9), "pF": ("capacitance", 1e-12),
-    "Hz": ("frequency", 1.0), "kHz": ("frequency", 1e3),
-}
-PER_TIME_DIMENSIONS = {"dimensionless": "frequency", "length": "speed", "angle": "angular_velocity"}
+from physical_units import (PER_TIME_DIMENSIONS, UNITS, arithmetic_result, convert,
+                            derived_value, unit_name, unit_scale)
+
+
 METHODS = {"direct", "unit_conversion", "derived", "fitted", "assumption", "numerical_setting"}
 REQUIRED = {
     "parameter_id", "config_path", "source_ref", "source_value", "source_unit",
@@ -45,26 +36,6 @@ INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, Arithmetic
 
 def read_json(path):
     return parse_json(path.read_text(encoding="utf-8-sig"))
-
-
-def unit_name(value):
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("Expected an explicit nonempty unit")
-    return value.strip().replace("µ", "u").replace("μ", "u")
-
-
-def unit_scale(unit):
-    unit = unit.replace("°", "deg").replace("⁻¹", "^-1")
-    if unit in UNITS:
-        return UNITS[unit]
-    if unit.endswith("^-1"):
-        unit = "1/" + unit[:-3]
-    numerator, _, denominator = unit.partition("/")
-    top = UNITS.get(numerator)
-    bottom = UNITS.get(denominator)
-    if top and bottom and bottom[0] == "time" and top[0] in PER_TIME_DIMENSIONS:
-        return PER_TIME_DIMENSIONS[top[0]], top[1] / bottom[1]
-    return None
 
 
 def number(value):
@@ -81,34 +52,6 @@ def values(value):
         yield number(value)
 
 
-def arithmetic_result(operation, numbers, identity):
-    if operation == "product":
-        return math.prod(numbers)
-    if operation == "sum":
-        return sum(numbers)
-    if operation == "ratio" and len(numbers) == 2:
-        if numbers[1] == 0:
-            raise ValueError(f"Zero denominator in arithmetic derivation: {identity}")
-        return numbers[0] / numbers[1]
-    raise ValueError(f"Unsupported arithmetic derivation: {identity}; use a recorded project check")
-
-
-def convert(value, source_unit, target_unit):
-    source_unit, target_unit = unit_name(source_unit), unit_name(target_unit)
-    source, target = unit_scale(source_unit), unit_scale(target_unit)
-    if source is None or target is None:
-        raise ValueError(f"Unsupported conversion: {source_unit} -> {target_unit}")
-    if source[0] != target[0]:
-        raise ValueError(f"Incompatible dimensions or quantity kinds: {source_unit} -> {target_unit}")
-    if isinstance(value, list):
-        return [convert(item, source_unit, target_unit) for item in value]
-    value = number(value)
-    converted = value * (source[1] / target[1])
-    if not finite(converted) or value != 0 and converted == 0:
-        raise ValueError(f"Unit conversion outside numeric range: {value} {source_unit} -> {target_unit}")
-    return converted
-
-
 def same(actual, expected, rtol=1e-9, atol=0.0):
     if isinstance(expected, list):
         return isinstance(actual, list) and len(actual) == len(expected) and all(
@@ -121,18 +64,18 @@ def same(actual, expected, rtol=1e-9, atol=0.0):
     return type(actual) is type(expected) and actual == expected
 
 
-def pointer(config, path):
-    value = config
-    for token in pointer_tokens(path):
-        if isinstance(value, list):
-            if not token.isascii() or not token.isdigit() or str(int(token)) != token:
-                raise ValueError(f"Invalid array index in {path}")
-            value = value[int(token)]
-        else:
-            if not isinstance(value, dict):
-                raise ValueError(f"Cannot descend into scalar field in {path}")
-            value = value[token]
-    return value
+def same_parameter(actual, expected, rtol, atol):
+    """Representation tolerance must never mask loss, sign reversal or a unit-scale error."""
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected) and
+                all(same_parameter(a, b, rtol, atol) for a, b in zip(actual, expected)))
+    if not same(actual, expected, rtol, atol):
+        return False
+    if finite(actual) and finite(expected) and actual != expected:
+        # Use the smaller magnitude so reversing the comparison cannot hide a factor of 1000.
+        scale = min(abs(actual), abs(expected))
+        return abs(actual - expected) < scale and abs(actual - expected) <= max(atol, scale * rtol)
+    return True
 
 
 def check_config_unit(config, path, model_unit, identity, review):
@@ -207,7 +150,7 @@ def _check_mappings(rows):
 def check_project(project, config_path, parameters_path, network_path=None, runtime_path=None):
     project = Path(project).resolve()
     report = {
-        "status": "failed", "scope": "Declared values, supported unit conversions and exported CSV structure only",
+        "status": "failed", "scope": "Declared parameters, circuit exports and requested numerical comparisons only",
         "parameters_checked": 0, "numeric_config_values": 0, "network_checked": False,
         "issues": [], "manual_review": [], "summary": {},
     }
@@ -250,11 +193,17 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
             _parameter_value(expected)
             actual = pointer(config, path)
             check_config_unit(config, path, row["model_unit"], identity, report["manual_review"])
-            rtol = number(float(row.get("rtol") or "1e-9"))
-            atol = number(float(row.get("atol") or "0"))
-            if rtol < 0 or atol < 0:
-                raise ValueError("Tolerances cannot be negative")
-            if not same(actual, expected, rtol, atol):
+            rtol = csv_number(row.get("rtol") or "1e-9")
+            atol = csv_number(row.get("atol") or "0")
+            if not 0 <= rtol < 1 or atol < 0:
+                raise ValueError("Expected 0 <= rtol < 1 and nonnegative atol")
+            if unit_name(row["model_unit"]) == "count":
+                # Count identity is discrete, including in arrays and very large networks.
+                convert(actual, "count", "count")
+                convert(expected, "count", "count")
+                if actual != expected:
+                    raise ValueError("A configuration count must match exactly")
+            if not same_parameter(actual, expected, rtol, atol):
                 raise ValueError(f"Config value {actual!r} differs from mapped value {expected!r}")
             if method not in {"assumption", "numerical_setting"} and not row["source_ref"]:
                 raise ValueError("source_ref is required for this method")
@@ -266,7 +215,9 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
                     converted = original
                 else:
                     converted = convert(original, row["source_unit"], row["model_unit"])
-                if not same(expected, converted, rtol, atol):
+                if row["model_unit"] == "count" and expected != converted:
+                    raise ValueError("A source count must match exactly")
+                if not same_parameter(expected, converted, rtol, atol):
                     raise ValueError(f"Mapped value disagrees with source/conversion: {converted!r}")
             elif method in {"derived", "fitted"}:
                 artifact(project, row["derivation_ref"])
@@ -275,7 +226,7 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
             for bound, compare in (("lower_bound", lambda a, b: a >= b),
                                    ("upper_bound", lambda a, b: a <= b)):
                 if row.get(bound):
-                    limit = number(float(row[bound]))
+                    limit = csv_number(row[bound])
                     if not all(compare(value, limit) for value in values(actual)):
                         raise ValueError(f"Value outside {bound}={limit}")
             if row.get("integer", "").lower() not in {"", "true", "false"}:
@@ -292,18 +243,26 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
     if missing:
         issue("coverage", "Unmapped or invalid numeric config fields: " + ", ".join(missing))
 
+    report.update(stimulus_checked=False, solver_checked=False, synapses_checked=False,
+                  membrane_checked=False, network_origin_checked=False)
+    cells = observed = None
     if network_path is not None:
         try:
             network = read_json(local(project, str(network_path)))
-            check_network(project, config, units, network, report, issue)
+            cells = check_network(project, config, units, network, report, issue)
         except INPUT_ERRORS as error:
             issue("network_input", error)
     report["runtime_checked"] = False
     if runtime_path is not None:
         try:
-            check_runtime(project, config_path, config, rows, runtime_path, report)
+            observed = check_runtime(project, config_path, config, rows, runtime_path, report)
         except INPUT_ERRORS as error:
             issue("runtime_parameters", error)
+    if cells is not None:
+        try:
+            _verify_network_origin(project, config, network, observed, cells, report)
+        except INPUT_ERRORS as error:
+            issue("network_origin", error)
     report["status"] = "passed" if not report["issues"] else "failed"
     return report
 
@@ -320,6 +279,7 @@ def check_runtime(project, config_path, config, mappings, runtime_path, report):
     if check["run_id"] != runtime.get("run_id"):
         raise ValueError("Runtime export/check run mismatch")
     mapping = {row["parameter_id"]: row for row in mappings}
+    by_path = {row["config_path"]: unit_name(row["model_unit"]) for row in mappings}
     observed = runtime.get("parameters")
     if not isinstance(observed, list) or not observed:
         raise ValueError("No actual instance parameters exported")
@@ -336,170 +296,229 @@ def check_runtime(project, config_path, config, mappings, runtime_path, report):
         if local(project, item["getter_ref"]) not in checked_code:
             raise ValueError(f"Getter implementation is not bound to runtime export: {identity}")
         ids, actual = item.get("object_ids"), item.get("values")
-        if not isinstance(ids, list) or not ids or any(not isinstance(x, str) or not x.strip() for x in ids) or len(ids) != len(set(ids)):
+        if (not isinstance(ids, list) or not ids or len(ids) != len(set(ids)) or
+                any(not isinstance(x, str) or not x or x != x.strip() for x in ids)):
             raise ValueError(f"Missing/duplicate runtime object IDs: {identity}")
         if not isinstance(actual, list) or len(actual) != len(ids):
             raise ValueError(f"Runtime object/value count mismatch: {identity}")
         if "count_path" in item:
+            if by_path.get(item["count_path"]) != "count":
+                raise ValueError(f"Runtime count_path requires a mapped count: {identity}")
             if len(ids) != number(pointer(config, item["count_path"])):
                 raise ValueError(f"Incomplete runtime object coverage: {identity}")
         else:
             report["manual_review"].append({"parameter_id": identity, "reason": "Runtime object completeness needs project-specific check"})
         expected = pointer(config, row["config_path"])
         for value in actual:
-            converted = value if unit_name(item["unit"]) == unit_name(row["model_unit"]) else convert(value, item["unit"], row["model_unit"])
-            if not same(converted, expected, float(row.get("rtol") or 1e-9), float(row.get("atol") or 0)):
+            same_label = unit_name(item["unit"]) == unit_name(row["model_unit"])
+            converted = value if same_label and unit_name(item["unit"]) != "count" else convert(
+                value, item["unit"], row["model_unit"])
+            if ((row["model_unit"] == "count" and converted != expected) or
+                    not same_parameter(converted, expected, csv_number(row.get("rtol") or "1e-9"),
+                                       csv_number(row.get("atol") or "0"))):
                 raise ValueError(f"Actual instance differs from configuration: {identity}")
-    derived = set()
-    for item in runtime.get("derivations", []):
+    derived, dependencies = {}, {}
+    derivations = runtime.get("derivations", [])
+    if not isinstance(derivations, list):
+        raise ValueError("Runtime derivations must be an array")
+    for item in derivations:
         identity = item["parameter_id"]
         if identity not in mapping or identity in derived or mapping[identity]["method"] != "derived":
             raise ValueError(f"Unknown/duplicate/non-derived arithmetic result: {identity}")
-        derived.add(identity)
         operands = item.get("operands")
         if not isinstance(operands, list) or not operands:
             raise ValueError(f"Missing derivation operands: {identity}")
-        numbers = []
+        target = mapping[identity]["config_path"]
+        dependencies[target] = []
+        numbers, operand_units = [], []
         for operand in operands:
-            if not operand.get("unit") or not operand.get("source_ref"):
+            if not isinstance(operand, dict) or not all(
+                    isinstance(operand.get(key), str) and operand[key].strip() for key in ("unit", "source_ref")):
                 raise ValueError(f"Missing operand unit/source: {identity}")
+            if "config_path" in operand:
+                path = operand["config_path"]
+                if path not in by_path:
+                    raise ValueError(f"Unknown operand config path for {identity}: {path}")
+                value = convert(number(pointer(config, path)), by_path[path], operand["unit"])
+                if (value != operand["value"] if by_path[path] == "count"
+                        else not same_parameter(value, operand["value"], 1e-9, 0.0)):
+                    raise ValueError(f"Operand differs from actual configuration: {identity} {path}")
+                dependencies[target].append(path)
             numbers.append(number(operand["value"]))
-        operation = item.get("operation")
-        calculated = arithmetic_result(operation, numbers, identity)
+            operand_units.append(unit_name(operand["unit"]))
+        calculated = derived_value(item.get("operation"), numbers, operand_units, item["result_unit"], identity)
         row = mapping[identity]
-        result = calculated if unit_name(item["result_unit"]) == unit_name(row["model_unit"]) else convert(calculated, item["result_unit"], row["model_unit"])
-        if not same(result, pointer(config, row["config_path"]), float(row.get("rtol") or 1e-9), float(row.get("atol") or 0)):
-            raise ValueError(f"Recomputed derivation disagrees with configuration: {identity}")
-        report["manual_review"].append({"parameter_id": identity, "reason": "Arithmetic recomputed; operand provenance and compound dimensions still require review"})
-    report.update(runtime_checked=True, runtime_parameter_ids=sorted(seen), derivations_recomputed=sorted(derived))
+        unit = unit_name(row["model_unit"])
+        result = convert(calculated, item["result_unit"], unit)
+        expected = pointer(config, row["config_path"])
+        if unit == "count":
+            matches = result == number(expected)
+        else:
+            matches = same_parameter(result, expected, csv_number(row.get("rtol") or "1e-9"),
+                                     csv_number(row.get("atol") or "0"))
+        if not matches:
+            raise ValueError(f"Recomputed derivation disagrees with configuration: {identity} "
+                             f"({result} {unit} vs {expected} {unit})")
+        derived[identity] = {"value": result, "unit": unit}
+        reason = "已复算数值和单位，仍需核实操作数来源、单位声明与公式适用条件。"
+        if "volume_unit" in operand_units:
+            reason = "仅将同名 volume_unit 约分。请核实两处体积单位定义、取值和来源。"
+        report["manual_review"].append({"parameter_id": identity, "reason": reason})
+    list(TopologicalSorter(dependencies).static_order())
+    report.update(runtime_checked=True, runtime_parameter_ids=sorted(seen),
+                  derivations_recomputed=sorted(derived), derivation_values=derived)
+    return runtime, check
 
 
 def check_network(project, config, units, spec, report, issue):
+    from network_accuracy import check_connections, load_cells
+
     if not isinstance(spec, dict) or not isinstance(spec.get("cells"), dict):
         raise ValueError("Network specification requires cells")
+    unknown = set(spec) - {"cells", "connections", "stimulus", "synapse_replay", "solver_accuracy",
+                           "membrane_balance", "run_id", "run_ref"}
+    if unknown:
+        raise ValueError(f"Unknown network checks: {sorted(unknown)}")
 
     def configured(path, target_unit):
         if path not in units:
             raise ValueError(f"Expected config path needs a valid parameter mapping: {path}")
         return convert(pointer(config, path), units[path], target_unit)
 
-    cells_spec = spec["cells"]
-    counts = cells_spec["populations"]
-    if not isinstance(counts, dict) or not counts:
-        raise ValueError("Declare expected populations and their count config paths")
-    expected_counts = {}
-    for name, path in counts.items():
-        count = configured(path, "count")
-        if count < 0 or not float(count).is_integer():
-            raise ValueError(f"Invalid population count: {name}")
-        expected_counts[name] = int(count)
-    coordinates = cells_spec.get("coordinate_bounds", {})
-    if not isinstance(coordinates, dict):
-        raise ValueError("coordinate_bounds must map axis names to config paths")
-    if coordinates and set(coordinates) != {"x", "y", "z"}:
-        raise ValueError("Spatial checks require x, y and z bounds")
-    coordinate_unit = cells_spec.get("coordinate_unit", "um")
-    if coordinates and UNITS.get(unit_name(coordinate_unit), (None,))[0] != "length":
-        raise ValueError("Coordinate unit must be a supported length unit")
-    bounds = {}
-    for axis, path in coordinates.items():
-        pair = configured(path, coordinate_unit)
-        if not isinstance(pair, list) or len(pair) != 2 or pair[0] > pair[1]:
-            raise ValueError(f"Invalid coordinate bounds: {axis}")
-        bounds[axis] = pair
-    cells = {}
-    actual_counts = Counter()
-    for row in csv_rows(local(project, cells_spec["path"]), {"cell_id", "population"} | set(coordinates)):
-        identity, population = row["cell_id"], row["population"]
-        if not identity or identity in cells:
-            issue("cells", f"Missing or duplicate cell_id: {identity}")
-        else:
-            cells[identity] = population
-        actual_counts[population] += 1
-        for axis, pair in bounds.items():
-            value = number(float(row[axis]))
-            if not pair[0] <= value <= pair[1]:
-                issue("coordinates", f"{identity} {axis}={value} outside {pair}")
-    if not cells:
-        issue("cells", "No cells exported")
-    if any(actual_counts[name] != count for name, count in expected_counts.items()) or set(actual_counts) - set(counts):
-        issue("population_counts", f"Expected {expected_counts}; actual {dict(actual_counts)}")
+    summary = report["summary"]
+    cells, points = load_cells(project, spec["cells"], configured, summary, issue)
     report["network_checked"] = True
-    report["summary"]["populations"] = dict(actual_counts)
-    report["summary"]["coordinates_checked"] = bool(coordinates)
-    report["summary"]["connections_checked"] = False
-    if "connections" not in spec:
-        return
-    edge_spec = spec["connections"]
-    if not isinstance(edge_spec, dict):
-        raise ValueError("connections must be an object")
-    projections = edge_spec["projections"]
-    if not isinstance(projections, dict) or not projections:
-        raise ValueError("Declare projections and their source/target populations")
-    for key in ("allow_self", "allow_multiple"):
-        if not isinstance(edge_spec.get(key), bool):
-            raise ValueError(f"Explicit boolean required: {key}")
-    weight_unit, delay_unit = edge_spec["weight_unit"], edge_spec["delay_unit"]
-    if UNITS.get(unit_name(delay_unit), (None,))[0] != "time":
-        raise ValueError("Delay unit must be a supported time unit")
-    constraints = {}
-    contact_targets = {}
-    for label, rule in projections.items():
-        if not label.strip() or not isinstance(rule, dict):
-            raise ValueError(f"Projection rule must be an object: {label}")
-        if rule["source"] not in counts or rule["target"] not in counts:
-            raise ValueError(f"Unknown projection population: {label}")
-        constraints[label] = {}
-        if "count_path" in rule:
-            count = number(configured(rule["count_path"], "count"))
-            if count < 0 or not float(count).is_integer():
-                raise ValueError(f"Invalid projection count: {label}")
-            contact_targets[label] = int(count)
-        for quantity, unit in (("weight", weight_unit), ("delay", delay_unit)):
-            exact, interval = rule.get(quantity + "_path"), rule.get(quantity + "_bounds_path")
-            if bool(exact) == bool(interval):
-                raise ValueError(f"Specify exactly one value or bounds path: {label} {quantity}")
-            value = configured(exact or interval, unit)
-            if interval:
-                if not isinstance(value, list) or len(value) != 2 or value[0] > value[1]:
-                    raise ValueError(f"Invalid bounds: {label} {quantity}")
-            else:
-                number(value)
-            if quantity == "delay" and (value[0] if interval else value) < 0:
-                raise ValueError(f"Negative configured delay: {label}")
-            constraints[label][quantity] = (bool(interval), value)
-    seen, edge_counts = set(), Counter(dict.fromkeys(projections, 0))
-    required = {"source_id", "target_id", "projection", "weight", "delay"}
-    for row in csv_rows(local(project, edge_spec["path"]), required):
-        source, target, label = row["source_id"], row["target_id"], row["projection"]
-        edge_counts[label] += 1
-        if source not in cells or target not in cells or label not in projections:
-            issue("connections", f"Unknown cell or projection: {source}->{target} {label}")
+    if "connections" in spec:
+        check_connections(project, spec, cells, points, configured, lambda path: pointer(config, path),
+                          summary, report["manual_review"], issue)
+    if "stimulus" in spec:
+        try:
+            from stimulus_accuracy import check_stimulus
+            summary["stimulus"] = check_stimulus(project, config, units, spec["stimulus"], cells,
+                                                 pointer=pointer, convert=convert)
+            report["stimulus_checked"] = True
+        except INPUT_ERRORS as error:
+            issue("stimulus", error)
+    if "synapse_replay" in spec:
+        try:
+            from synaptic_response import check_synapses
+            summary["synapse_replay"] = check_synapses(project, spec, cells, configured)
+            report["synapses_checked"] = True
+        except INPUT_ERRORS as error:
+            issue("synapse_replay", error)
+    if "solver_accuracy" in spec:
+        from solver_accuracy import check_solver_accuracy
+        result = check_solver_accuracy(project, spec["solver_accuracy"], config=config, network=spec, units=units)
+        summary["solver_accuracy"] = result
+        if result["status"] == "passed" and report["synapses_checked"]:
+            from check_records import same_readout
+            trace = summary["synapse_replay"]
+            if (not same_readout(trace["dt_ms"], result["production_dt_ms"])
+                    or not same_readout(trace["duration_ms"], result["duration_ms"])):
+                issue("network_origin", "电导回放与采用的求解记录步长或时长不一致")
+        if result["scope"] == "sampled_trace_step_sensitivity":
+            report["manual_review"].append({"reason": "本次仅比较步长敏感性，缺少解析参照，不能据此断定方程实现正确。"})
+        if result.get("verified_simulation_runs") == 0:
+            report["manual_review"].append({"reason": "步长比较缺少各档独立的运行记录，仍需核实每档的原始导出、代码和计算环境。"})
+        if result["scope"].startswith("per_cell_spike_"):
+            report["manual_review"].append({"reason": "逐细胞尖峰计数稳定只支持计数复现。时序、轨迹及生理有效性各需单独检验。"})
+        report["solver_checked"] = result["status"] == "passed"
+        if not report["solver_checked"]:
+            issue("solver_accuracy", "; ".join(result["issues"]) or result["status"])
+    if "membrane_balance" in spec:
+        try:
+            from membrane_balance import check_balance
+            summary["membrane_balance"] = check_balance(project, config, units, spec, cells, configured, summary)
+            report["membrane_checked"] = True
+            report["manual_review"].append({"reason": "须核实离子电流来自通道方程或独立记录。电流平衡无法辨别用同一式子反算的电流。"})
+        except INPUT_ERRORS as error:
+            issue("membrane_balance", error)
+    return cells
+
+
+def _verify_network_origin(project, config, spec, observed, cells, report):
+    """Require a recorded circuit to belong to the same execution as the measured objects."""
+    from check_records import RUN_SCHEMA, same_structure, verify_run
+
+    measured, check = observed if observed else (None, None)
+    roster = spec["cells"].get("runtime_parameters", {})
+    if not isinstance(roster, dict):
+        raise ValueError("cells.runtime_parameters must map parameter IDs to population lists")
+    if roster:
+        if not measured:
+            raise ValueError("Inspecting runtime cell IDs requires an instance export")
+        by_id = {item["parameter_id"]: item for item in measured["parameters"]}
+        for pid, groups in roster.items():
+            if not (isinstance(groups, list) and groups and len(set(groups)) == len(groups)
+                    and set(groups) <= spec["cells"]["populations"].keys() and pid in by_id):
+                raise ValueError(f"Invalid runtime population assignment: {pid}")
+            expected = {cid for cid, pop in cells.items() if pop in groups}
+            actual = set(by_id[pid]["object_ids"])
+            if actual != expected:
+                raise ValueError(f"{pid} cell IDs differ: missing {sorted(expected-actual)[:5]}, "
+                                 f"extra {sorted(actual-expected)[:5]}")
+        report["summary"]["cell_parameters_checked"] = sorted(roster)
+
+    target = spec.get("run_ref")
+    if "run_ref" in spec:
+        local(project, target)
+    if check:
+        if "run_ref" in spec and local(project, target) != local(project, check["run_ref"]):
+            raise ValueError("Network and instance export identify different run records")
+        target = check["run_ref"]
+    run_id = spec.get("run_id")
+    if "run_id" in spec and (not isinstance(run_id, str) or not run_id.strip()):
+        raise ValueError("Network run_id must be nonempty")
+    exports = []
+    for section, checked, fields in (("stimulus", "stimulus_checked", ("records",)),
+                                     ("synapse_replay", "synapses_checked", ("spikes", "traces")),
+                                     ("membrane_balance", "membrane_checked", ("records",)),
+                                     ("solver_accuracy", "solver_checked", ("production_run",))):
+        if section not in spec:
             continue
-        rule = projections[label]
-        if (cells[source], cells[target]) != (rule["source"], rule["target"]):
-            issue("direction", f"Wrong source/target populations: {source}->{target} {label}")
-        if source == target and not edge_spec["allow_self"]:
-            issue("self_connection", f"Self connection: {source}")
-        pair = (source, target)
-        if pair in seen and not edge_spec["allow_multiple"]:
-            issue("multiple_contacts", f"Repeated directed pair: {pair}")
-        if not edge_spec["allow_multiple"]:
-            seen.add(pair)
-        for quantity in ("weight", "delay"):
-            actual = number(float(row[quantity]))
-            interval, expected = constraints[label][quantity]
-            valid = expected[0] <= actual <= expected[1] if interval else same(actual, expected)
-            if not valid or (quantity == "delay" and actual < 0):
-                issue(quantity, f"{source}->{target} {label}: {actual} vs {expected}")
-    for label in projections:
-        if label in contact_targets:
-            if edge_counts[label] != contact_targets[label]:
-                issue("projection_counts", f"{label}: expected {contact_targets[label]} contacts, observed {edge_counts[label]}")
-        elif not edge_counts[label]:
-            report["manual_review"].append(dict(projection=label, reason="该通路没有导出连接。请核对零连接是否符合设计和实际抽样。"))
-    report["summary"]["connections_checked"] = True
-    report["summary"]["contacts_by_projection"] = dict(edge_counts)
+        if not report[checked]:
+            return  # The section already explains its own unsupported or invalid output.
+        observed_row = report["summary"][section]
+        identity = observed_row.get("run_id", observed_row.get("production_run_id"))
+        if identity is not None:
+            if run_id is not None and identity != run_id:
+                raise ValueError(f"{section} and network run IDs differ")
+            run_id = identity
+        record = observed_row if section == "solver_accuracy" else spec[section]
+        exports.extend(record[k] for k in fields)
+    if not target:
+        report["manual_review"].append({"reason": "只核对导出表与配置，未提供运行记录，不能确认这些数据来自采用的仿真。"})
+        return
+    data = read_json(local(project, target))
+    if run_id is not None and data["run_id"] != run_id:
+        raise ValueError("Network or stimulus belongs to a different run")
+    refs = [spec[k]["path"] for k in ("cells", "connections") if k in spec]
+    refs.extend(exports)
+    paths = [local(project, ref) for ref in refs]
+    if len(paths) != len(set(paths)):
+        raise ValueError("Each declared network table must reference a distinct execution output")
+    if data.get("record_schema") == RUN_SCHEMA:
+        # verify_check has already validated its run. With a standalone
+        # --network, explicitly verify the record, its configuration and outputs.
+        if not check:
+            data = verify_run(project, target)
+        if not same_structure(read_json(local(project, data["config_ref"])), config):
+            raise ValueError("Network configuration differs from the executed configuration")
+        if data["stage"] not in {"simulation", "construction"}:
+            raise ValueError("Network tables must come from the construction or simulation run")
+        outputs = {local(project, k) for k in data["output_sha256"]}
+        report["network_model_version"] = data["model_version"]
+    elif check and "run_ref" not in spec:
+        outputs = {local(project, k) for k in check["data_sha256"]}
+        report["manual_review"].append({"reason": "旧格式只能检查已登记的文件，无法确认每份表都是该轮直接导出。"})
+    else:
+        raise ValueError("A network run_ref requires a verified run record")
+    for path in paths:
+        if path not in outputs:
+            raise ValueError(f"Network export does not belong to the checked run: {path.name}")
+    report["network_run_id"] = data["run_id"]
+    report["network_run_ref"] = target
+    report["network_origin_checked"] = data.get("record_schema") == RUN_SCHEMA
 
 
 def main(argv=None):

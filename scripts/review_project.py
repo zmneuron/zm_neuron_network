@@ -28,7 +28,7 @@ from show_progress import render_progress
 
 import calibration
 from precision import REGISTERED_OBSERVATIONS
-from check_records import (check_captured_design, consistent_review, counts_calls as is_call_unit, fingerprint, local, parse_json,
+from check_records import (check_captured_design, check_circuit_design, circuit_design, consistent_review, counts_calls as is_call_unit, fingerprint, local, parse_json,
                            json_bytes, publish_bytes, read, require, round_records, same_structure, verify_run)
 
 RECORD_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError)
@@ -306,6 +306,9 @@ def capture_review(project, plan_path="docs/task_plan.json", skill=None):
                     plan_id=plan["plan_id"], initial_model_version=plan["model_version"],
                     scope=state, criteria=criteria, skill_files=skills,
                     datasets=review.get("datasets", []), selection_uses=review.get("selection_uses", []))
+    circuit = circuit_design(root, plan)
+    if circuit is not None:
+        baseline["circuit_design"] = circuit
     baseline["reuse_contract"] = plan.get("reuse", {}).get("contract")
     if full_model_task(plan) and "research_delivery" in review:
         from research_delivery import check_plan
@@ -659,6 +662,7 @@ def _original_standards(root, plan, baseline, state, *, evaluation_gaps=None):
 def _check_scope(root, plan, baseline, report, skill):
     require(baseline.get("review_contract") == plan.get("review_contract") and baseline.get("plan_id") == plan.get("plan_id"), "Capture belongs to another plan")
     check_captured_design(plan, baseline, full_model_task(plan))
+    check_circuit_design(root, plan, baseline)
     if baseline.get("reuse_contract"):
         require(isinstance(plan.get("reuse"), dict) and plan["reuse"].get("contract") == baseline["reuse_contract"],
                 "Previously required reuse review cannot be removed as a legacy exemption")

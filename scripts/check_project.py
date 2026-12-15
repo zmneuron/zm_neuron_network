@@ -228,6 +228,15 @@ def check_structure(project, plan_path="docs/task_plan.json", phase="implemented
             numeric = report["checks"]["parameters"]
             if numeric["status"] != "passed":
                 return report
+            if files.get("network") and plan.get("run_record_contract") == RUN_SCHEMA:
+                require(numeric.get("network_origin_checked") is True,
+                        "Network exports need the verified model run (runtime or network.run_ref)")
+                require(numeric.get("network_model_version") == plan["model_version"],
+                        "Network exports belong to a different model version")
+                require(any(run.get("run_id") == numeric["network_run_id"]
+                            and local(root, run["record"]) == local(root, numeric["network_run_ref"])
+                            for run in analysis["runs"]),
+                        "The verified circuit is missing from the analyzed runs")
             wanted = ids(plan.get("runtime_parameter_ids"), "runtime_parameter_ids", plan["dynamics"] == "static")
             require(wanted <= set(numeric.get("runtime_parameter_ids", [])), "Required actual instance parameters were not checked")
             if report["checks"]["outputs"]["status"] != "passed":

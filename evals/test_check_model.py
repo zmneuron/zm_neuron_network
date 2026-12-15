@@ -434,7 +434,9 @@ def main():
         "checker_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
         "test_runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "parameter_template_sha256": hashlib.sha256((SKILL / "assets" / "parameter_mapping.csv").read_bytes()).hexdigest(),
-        "dependencies_sha256": {"scripts/check_records.py": hashlib.sha256((SKILL / "scripts/check_records.py").read_bytes()).hexdigest()},
+        "dependencies_sha256": {f"scripts/{name}.py": hashlib.sha256(
+            (SKILL / "scripts" / f"{name}.py").read_bytes()).hexdigest()
+            for name in ("check_records", "physical_units", "network_accuracy", "stimulus_accuracy", "solver_accuracy", "synaptic_response", "membrane_balance")},
         "scope": "Synthetic checks of parameter mapping, exported network and CLI; not biological or independent agent evaluation",
         "status": "passed" if result.wasSuccessful() else "failed", "tests_run": result.testsRun,
         "cases": result.cases, "failures": len(result.failures), "errors": len(result.errors),

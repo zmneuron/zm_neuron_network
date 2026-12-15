@@ -8,7 +8,8 @@ from itertools import islice, product
 from pathlib import Path, PurePosixPath
 
 from calibration import finite, fingerprint
-from check_model import arithmetic_result, pointer
+from check_model import check_config_unit, pointer
+from physical_units import arithmetic_result, convert, derived_value, unit_scale
 from check_records import fingerprint as file_digest, local, read, require, verify_run
 
 
@@ -40,6 +41,9 @@ def check_design(root: Path, space, configurations):
     for path, values in axes.items():
         require(isinstance(values, list) and len(values) >= 2 and all(finite(v) for v in values)
                 and len(set(values)) == len(values), f"独立待估参数须有多个不同的有限候选值：{path}")
+    derived = design.get("derived", {})
+    require(isinstance(derived, dict), "派生量须对应具体配置字段与计算式")
+    require(not (set(axes) & set(derived)), "同一参数不能既独立取值又由其他量推导")
     from mismatch import _fixed, contrast_axes
     rule = contrast_axes(space, configurations)
     if rule is not None:
@@ -50,16 +54,22 @@ def check_design(root: Path, space, configurations):
     reference = read(local(root, design["reference_ref"]))
     original = tuple(pointer(reference, p) for p in order)
     require(all(finite(v) for v in original), "原始配置缺少待估参数的有限参考值")
-    derived = design.get("derived", {})
-    require(isinstance(derived, dict), "派生量须对应具体配置字段与计算式")
     paths = order + list(derived)
+    required_units = set(paths)
     equations = {}
     for path, formula in derived.items():
         require(isinstance(formula, dict) and isinstance(formula.get("operands"), list) and formula["operands"],
                 f"派生量缺少方程或上游量：{path}")
         args = formula["operands"]
         require(all(finite(a) or isinstance(a, str) and a.startswith("/") for a in args), f"派生量的操作数无效：{path}")
+        required_units.update(a for a in args if isinstance(a, str))
         equations[path] = [a for a in args if isinstance(a, str) and a in derived]
+    units = design.get("units")
+    if "units" in design:
+        require(isinstance(units, dict) and required_units == units.keys() and all(map(unit_scale, units.values())),
+                "逐项声明所有搜索轴、派生量及公式所用配置字段的物理单位")
+        for path in axes:
+            convert(axes[path], units[path], units[path])
     list(TopologicalSorter(equations).static_order())
     fixed = _fixed(reference, paths)
     tasks = task_axes(space)
@@ -74,12 +84,24 @@ def check_design(root: Path, space, configurations):
                 "原始配置与同名候选文件不一致")
     for ref, config in {design["reference_ref"]: reference, **configurations}.items():
         require(_fixed(config, paths) == fixed, f"固定参数、方程或结构在不同组合间发生变化：{ref}")
+        if units is not None:
+            for path, unit in units.items():
+                check_config_unit(config, path, unit, path, [])
+                observed = pointer(config, path)
+                require(finite(observed), f"待估参数或派生量须为有限标量 {path}")
+                convert(observed, unit, unit)
         for path, formula in derived.items():
             numbers = [pointer(config, a) if isinstance(a, str) else a for a in formula["operands"]]
             recorded = pointer(config, path)
             require(finite(recorded) and all(map(finite, numbers)), f"派生量或其上游缺少有限数值：{ref} {path}")
-            value = arithmetic_result(formula.get("operation"), numbers, path)
-            require(finite(value) and math.isclose(recorded, value, rel_tol=1e-9),
+            if units is None:
+                # Older, registered formulas specify their own conversion factors.
+                value = arithmetic_result(formula.get("operation"), numbers, path)
+            else:
+                inputs = [units[a] if isinstance(a, str) else "1" for a in formula["operands"]]
+                value = derived_value(formula.get("operation"), numbers, inputs, units[path], path)
+            discrete = units is not None and unit_scale(units[path])[0] == "count"
+            require(finite(value) and (recorded == value if discrete else math.isclose(recorded, value, rel_tol=1e-9)),
                     f"派生量与方程不一致：{ref} {path}")
     for ref, config in configurations.items():
         point = tuple(pointer(config, p) for p in order)
@@ -128,7 +150,8 @@ def check_design(root: Path, space, configurations):
                     "稀疏首轮只有逐个调参，须安排可行的多参数同时变化组合")
     return dict(mode=design["mode"], cartesian=total, excluded=len(excluded), scheduled=len(scheduled),
                 unsampled=unsampled, development_tasks=len(scheduled) * len(tasks["condition"]) * len(tasks["repeat"]),
-                sampled_ranges=sampled_ranges, reference_fingerprint=fingerprint(reference))
+                sampled_ranges=sampled_ranges, reference_fingerprint=fingerprint(reference),
+                **({"units": units} if units is not None else {}))
 
 
 def _task_rows(path, axes, allowed):

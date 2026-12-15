@@ -19,7 +19,7 @@
 | `dynamics, state, state_reason` | `spiking/rate/static`；`resting/other/static`。选择默认静息态以外的状态时说明授权范围与理由。静态结构不填写虚构动力学。 |
 | `features` | 已选择的 `spatial/lfp/plasticity/resting_spiking/resting_rate`；它们在清单目录中关联必须覆盖的事项。其他机制通过明确的事项登记，必要时扩充有版本的规则。 |
 | `spec_ref, spec_sha256` | 当前完整构建方法及文件 SHA256（用于检查文件是否改变）。方法改动后核对要求，更新记录，不能只改校验值绕过审阅。 |
-| `files` | 逐项表、模块索引、参数表、实际配置、实际实例导出、分析记录；`network` 可指向网络数值检查说明。不使用的可选路径删除字段，不能填写空路径后声称完成。 |
+| `files` | 逐项表、模块索引、参数表、实际配置、实际实例导出、分析记录；`network` 可指向[网络数值检查说明](network-accuracy.md)。对使用 `zm-neuron-run/1` 的正式工程，需从实例记录或 `network.run_ref` 确认相同模型版本及本次运行的实际导出。不使用的可选路径删除字段，不能填写空路径后声称完成。 |
 | `runtime_parameter_ids` | 本轮必须从实际对象核对的关键参数标识，在运行前确定。动态构建至少有一项；参数数量、适用对象及覆盖范围按研究需要确定，不能只挑已通过的参数。 |
 | `requirements` | 每项包含唯一 `id`、具体 `description`、原要求或决定的 `source_ref`，以及 `item_ids,module_ids,parameter_ids,step_ids,result_ids` 数组。除不涉及具体参数时的 `parameter_ids` 外均非空。用简短出处和 `source_kind` 区分 `user`、`document_suggestion`、`assistant_choice`；文档建议说明是否采纳及理由，后来明确取舍优先，不复制整段私人聊天。这里登记本轮必需要求。 |
 | `review_contract, review` | 新任务采用 `zm-neuron-review/2`，在同一计划中保存原目标、科学问题、必需完成项、数据用途、接受依据和适用技能文件；开始记录与恢复/交付核对见下节。不能只登记实现者容易完成的事项。 |

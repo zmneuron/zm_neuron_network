@@ -107,7 +107,9 @@ def setup(root):
     shutil.copy2(SKILL/"scripts/check_records.py", root/"model/run_records.py")
     # Retain the exact controller and its local dependencies for repeat execution.
     for folder, filenames in {"evals": ["calibration_case.py", "calibration_figures.py", "workflow_case.py"],
-                              "scripts": ["calibration.py", "check_records.py", "check_elements.py", "check_model.py"]}.items():
+                              "scripts": ["calibration.py", "check_records.py", "check_elements.py", "check_model.py",
+                                          "physical_units.py", "network_accuracy.py", "stimulus_accuracy.py",
+                                          "solver_accuracy.py", "synaptic_response.py", "membrane_balance.py"]}.items():
         for filename in filenames:
             dest = root/"reproduction"/folder/filename; dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SKILL/folder/filename, dest)

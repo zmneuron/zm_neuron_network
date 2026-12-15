@@ -2,7 +2,7 @@
 
 原清单详细事项、启用模块七项定义及完成状态，另按[逐项完整性检查](element-coverage.md)核对；本页数值工具通过不能代替模块完整性检查。
 
-[check_model.py](../scripts/check_model.py) 只读取指定文件，默认向标准输出打印 JSON，失败返回非零退出码。可检查参数对应、有限种类的单位转换和导出的细胞/连接 CSV。不会执行来源公式、导入模型或自动调参，也不会修改配置、数据和源码。它不能判断文献适用性、机制是否正确或是否得到实测验证。
+[check_model.py](../scripts/check_model.py) 只读取指定文件，默认向标准输出打印 JSON，失败返回非零退出码。核对参数、实例和实际导出表。按研究问题在同一网络说明中选用[连接与来源](network-accuracy.md)、[实际刺激](stimulus-accuracy.md)、[突触与膜电流](synaptic-response.md)和[步长比较](solver-accuracy.md)。未声明的项目不作通过判断。不会执行来源公式、导入模型或自动调参，也不会修改配置、数据和源码。它不能判断文献适用性、机制是否正确或是否得到实测验证。
 
 ## 参数表与实际配置
 
@@ -27,7 +27,7 @@
 
 在参数对应表中，只有 `unit_conversion` 通过单位表计算预期值。`direct` 核对原值与相同的单位标签。`assumption` 和 `numerical_setting` 核对声明值与配置。`derived` 和 `fitted` 另外核对推导或拟合文件并列入人工复核。这些方法均可登记模型实际使用的单位。参数未登记造成的覆盖缺项和单位换算失败，在报告中分别查看 `coverage` 的字段和 `parameter` 的具体原因。
 
-支持的基本单位包括时间 `s, ms, us`、长度 `m, cm, mm, um`、角度 `rad, deg, °`、频率 `Hz, kHz` 及电生理量 `V/mV/uV`、`A/nA/pA`、`S/uS/nS/pS`、`F/uF/nF/pF`。微前缀可以写作 `u`、`µ` 或 `μ`。无量纲用 `1`，细胞或接触数量用 `count`。上述长度或角度除以时间可组成线速度和角速度单位，例如 `40 cm/s = 0.4 m/s` 与 `180 deg/s = π rad/s`。倒数时间可写作 `1/ms`、`ms^-1` 或 `ms⁻¹`，例如 `0.02/ms = 20 Hz`（表中填 `0.02` 和 `1/ms`）。
+[完整单位表与推导示例](physical-units.md)包括电阻、比膜电容、面积、体积及密度。支持的基本单位包括时间 `s, ms, us`、长度 `m, cm, mm, um`、角度 `rad, deg, °`、频率 `Hz, kHz` 及电生理量 `V/mV/uV`、`A/nA/pA`、`S/uS/nS/pS`、`F/uF/nF/pF`。微前缀可以写作 `u`、`µ` 或 `μ`。无量纲用 `1`，细胞或接触数量用 `count`。上述长度或角度除以时间可组成线速度和角速度单位，例如 `40 cm/s = 0.4 m/s` 与 `180 deg/s = π rad/s`。倒数时间可写作 `1/ms`、`ms^-1` 或 `ms⁻¹`，例如 `0.02/ms = 20 Hz`（表中填 `0.02` 和 `1/ms`）。
 
 工具同时核对量纲和物理量种类。电压与电导的量纲不同，因此 `mV → uS` 会报错。弧度在国际单位制中的量纲为一，周期频率与角频率仍代表不同的物理量，因此 `Hz → rad/s` 也会报错。如需由周期频率计算相位的角频率，应以 `derived` 记录 `ω = 2πf` 及其适用条件。其他复合单位和 PSP 到后端权重等模型相关换算，应保留实际单位，由项目计算并复核。
 
@@ -70,7 +70,7 @@ python <skill_dir>/scripts/check_model.py --project <project> --config results/<
 
 - 细胞表字段是 `cell_id,population`，空间模型再包含 `x,y,z`。检查唯一标识、群体实际数量、三轴范围与有限值；非空间模型省略 `coordinate_bounds`，报告明确不检查坐标。已有别的列名时由项目导出器生成适配表，不直接重命名原始记录来猜单位。
 - 连接表字段是 `source_id,target_id,projection,weight,delay`，每行代表一个实际接触。检查目标是否存在、实际来源/目标群是否符合投射定义、自连和重复对、权重及非负延迟。多接触允许与否必须显式设定，多个受体共用同一细胞对的表示也需按本模型定义处理。
-- 定值用 `weight_path/delay_path`；分布的取值边界用 `weight_bounds_path/delay_bounds_path`，配置值为 `[下限, 上限]`。每个量只能选择一种。工具不据有限样本验证分布形状、连接概率、入出度或距离规则，这些属于项目自己的统计或生成规则检查。
+- 定值用 `weight_path/delay_path`；分布的取值边界用 `weight_bounds_path/delay_bounds_path`，配置值为 `[下限, 上限]`。每个量只能选择一种。[投射约束](network-accuracy.md#网络表核对)可核对不同伙伴与接触数、概率边界、受体、区室标签和三维直线传播延迟。随机实现的分布形状及其生理依据另按原生成规则检验。
 - 数值比较会按参数表声明的单位转换到导出表声明的单位。单位声明是否符合真正写出的物理量仍需从生成代码核对；一组伪造但相互一致的表不会因本工具通过就变成可信模型。
 - CSV 工具适合可导出规模的网络。大规模 HDF5、程序化连接或多区室专用格式保留原格式，由项目实现等价检查并明确覆盖范围。不得用少量抽样替代全体数量和标识检查。
 
@@ -78,7 +78,7 @@ python <skill_dir>/scripts/check_model.py --project <project> --config results/<
 python <skill_dir>/scripts/check_model.py --project <project> --config results/<run_id>/config_used.json --parameters docs/research/parameter_mapping.csv --network tests/construction_checks.json --output results/<run_id>/construction_check.json
 ```
 
-`--output` 必须指向尚不存在的文件，父目录须已存在，已有文件不会被覆盖。不加该参数时不写文件。项目交付时若依赖这个工具，将实际使用的脚本及 `check_records.py` 保存到项目 `tests/` 并记录版本；运行不能依赖个人的 Skill 安装路径。
+`--output` 必须指向尚不存在的文件，父目录须已存在，已有文件不会被覆盖。不加该参数时不写文件。项目交付时若依赖这个工具，在项目内保留实际使用的脚本及其依赖并记录版本。完整数值复查包括 `check_model.py, check_records.py, physical_units.py, network_accuracy.py, stimulus_accuracy.py, synaptic_response.py, membrane_balance.py, solver_accuracy.py`。运行不依赖个人技能目录。
 
 ## 从实际实例读取参数与复算转换
 
@@ -86,7 +86,7 @@ python <skill_dir>/scripts/check_model.py --project <project> --config results/<
 
 运行导出根对象含 `schema_version: 1`、`run_id`、实际配置的 `config_sha256`、模型及导出代码的 `code_sha256`、本次 `check_ref`，以及 `parameters` 数组。检查记录格式见[联合检查说明](project-checks.md)。工具确认对象标识唯一、数量相符、单位转换后实例值等于实际配置，并验证运行、配置和代码对应。适用于逐对象同一参数设定；分布采样、按区室变化或复杂数组由项目实现对应的分布/覆盖检查，不把分布强制当成常数。
 
-可在 `derivations` 保存关键算术推导：`parameter_id,operation,operands,result_unit`。每个操作数包含 `value,unit,source_ref`。支持 `product`、`sum` 和两个操作数的 `ratio`，重算结果再与对应配置比较；例如数量来自密度与体积。工具复算算术，不自动证明复合单位或来源适用性。生理模型相关的非线性换算仍由项目的实际函数和结构化检查核对，通用工具不执行公式字符串或任意来源代码。
+可在 `derivations` 保存关键算术推导：`parameter_id,operation,operands,result_unit`。每个操作数包含 `value,unit,source_ref`。支持 `product`、`sum` 和两个操作数的 `ratio`，重算结果再与对应配置比较；例如数量来自密度与体积。已知量先按[物理单位](physical-units.md)折算并核对量纲，再换到指定结果单位。操作数提供 `config_path` 时同时检查上游取值，拒绝循环依赖。来源和公式适用性仍需核实。生理模型相关的非线性换算仍由项目的实际函数和结构化检查核对，通用工具不执行公式字符串或任意来源代码。
 
 联合任务中提前登记 `runtime_parameter_ids`，确保关键实例参数不能在交付时漏掉。当前适配从实际使用的后端开始：记录它的对象读取接口、后端量纲、标识、读取时机及所需规模，不预先建立覆盖所有后端的框架。维护时用真实构造并积分的合成 LIF 对象验证这条路径；这不代表已验证 NEURON/NEST 等所有后端或真实生理参数。
 
