@@ -9,6 +9,32 @@ from stage_review import check_prediction_precision, summarize
 
 
 class StageReviewTests(unittest.TestCase):
+    def test_a_positive_summary_cannot_hide_broken_implementation_or_incomplete_execution(self):
+        for implementation, execution in (("failed", "completed"), ("passed", "incomplete")):
+            result = dict(full_model_task=True, checkpoint="delivery", status="passed", issues=[],
+                          required_outcome_ids=["R"], final_model_ready=True, goal_complete=True,
+                          ready_to_send=True, ready_to_send_final_model=True, ready_to_deliver=True,
+                          work_state="final_model", axes=dict(execution=dict(status=execution)),
+                          scope=dict(required_axes=["execution"]),
+                          checks={"final_evidence": {"requirements": {"R": {"status": "passed"}},
+                                                    "status": "passed", "run_ref": "v2/run.json"}})
+            summarize(result, dict(status=implementation, issues=["bad module"] if implementation == "failed" else []))
+            with self.subTest(implementation=implementation, execution=execution):
+                self.assertEqual(result["work_state"], "repair_required")
+                self.assertFalse(any(result[key] for key in ("final_model_ready", "goal_complete", "ready_to_send",
+                                                             "ready_to_deliver", "ready_to_send_final_model")))
+
+    def test_test_prediction_does_not_turn_a_negative_outcome_into_a_positive_one(self):
+        result = dict(full_model_task=True, checkpoint="delivery", status="passed", issues=[],
+                      required_outcome_ids=["R"], final_model_ready=True, goal_complete=True, work_state="final_model",
+                      axes=dict(execution=dict(status="completed"), independent_evaluation=dict(status="not_supported")),
+                      scope=dict(independent_goal="test_prediction", required_axes=["execution", "independent_evaluation"]),
+                      checks={"final_evidence": {"requirements": {"R": {"status": "passed"}},
+                                                "status": "passed", "run_ref": "v2/run.json"}})
+        summarize(result, dict(status="passed"))
+        self.assertTrue(result["goal_complete"])
+        self.assertEqual(result["axes"]["independent_evaluation"]["status"], "not_supported")
+
     def test_an_unverified_required_item_blocks_all_final_flags_at_95_percent(self):
         ids = [f"R{i}" for i in range(20)]
         rows = {key: {"status": "passed"} for key in ids}

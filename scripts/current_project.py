@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 
 from check_model import parse_json, pointer, same, unit_name
-from check_records import fingerprint, local, read, require
+from check_records import fingerprint, finite, local, read, require, same_structure
 
 CURRENT_PLAN = "docs/task_plan.json"
 CURRENT_CONTRACT = "zm-neuron-review/2"
@@ -28,7 +28,7 @@ def _identity(plan):
 def _compatible_plan(candidate, current):
     # The identity alone is insufficient: two files can claim the same version
     # while pointing to different results, parameters or scientific decisions.
-    return _identity(candidate) == _identity(current) and candidate == current
+    return _identity(candidate) == _identity(current) and same_structure(candidate, current)
 
 
 def resolve_current_plan(root, plan_path=CURRENT_PLAN, *, historical=False):
@@ -44,9 +44,9 @@ def resolve_current_plan(root, plan_path=CURRENT_PLAN, *, historical=False):
     if historical:
         return selected
     canonical = local(root, CURRENT_PLAN)
-    current = read(canonical)
-    _identity(current)
+    current = candidate if selected == canonical else read(canonical)
     if selected != canonical:
+        _identity(current)
         require(_compatible_plan(candidate, current),
                 "Selected plan differs from the current docs/task_plan.json; "
                 "reconcile the adopted version and preserve the old plan as history, "
@@ -83,14 +83,21 @@ def _documented_value(excerpt, value):
     if isinstance(value, bool):
         return re.search(r"(?<![\w])" + str(value).lower() + r"(?![\w])", excerpt.lower()) is not None
     if isinstance(value, (int, float)):
-        require(math.isfinite(value), "Documented parameter is not finite")
-        numbers = re.findall(r"(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![0-9.])", excerpt)
+        require(finite(value), "Documented parameter is not finite")
+        numbers = re.findall(r"(?<![A-Za-z0-9_.+-])[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![0-9.])",
+                             excerpt.replace("−", "-"))
         return any(math.isclose(float(n), value, rel_tol=1e-9, abs_tol=0.0) for n in numbers)
     if isinstance(value, str):
         return bool(value) and value in excerpt
     if isinstance(value, list):
         return json.dumps(value, ensure_ascii=False) in excerpt or json.dumps(value, ensure_ascii=False, separators=(",", ":")) in excerpt
     return False
+
+
+def _documented_unit(excerpt, unit):
+    # A is not pA, Hz is not kHz, and pA/s is a different physical quantity.
+    token = re.escape(unit_name(unit))
+    return re.search(r"(?<![A-Za-z_/])" + token + r"(?![A-Za-z_/\d⁻^])", unit_name(excerpt)) is not None
 
 
 def check_current_artifacts(root, plan, analysis=None, checkpoint="delivery", *, plan_ref=CURRENT_PLAN):
@@ -203,13 +210,14 @@ def check_current_artifacts(root, plan, analysis=None, checkpoint="delivery", *,
         parameters = None
         if exists(parameter_file):
             with parameter_file.open(encoding="utf-8-sig", newline="") as stream:
-                reader = csv.DictReader(stream)
+                reader = csv.DictReader(stream, strict=True)
                 fields = reader.fieldnames or []
                 required = {"parameter_id", "config_path", "model_value", "model_unit"}
                 require(len(fields) == len(set(fields)) and required <= set(fields), "Current parameter table lacks unique required columns")
                 parameter_rows = [(reader.line_num, row) for row in reader]
             parameters, table_paths = {}, {}
             for line, row in parameter_rows:
+                require(None not in row and None not in row.values(), f"Malformed current parameter table row: {line}")
                 location = dict(file=parameter_file.relative_to(root).as_posix(), line=line)
                 key = _nonempty(row.get("parameter_id"), "parameter_id in current table")
                 path = row.get("config_path") or ""
@@ -264,7 +272,7 @@ def check_current_artifacts(root, plan, analysis=None, checkpoint="delivery", *,
             if method is not None:
                 require(excerpt in method, "Current parameter explanation is absent from the construction method: " + identity)
             require(_documented_value(excerpt, expected), "Current method excerpt omits the actual parameter value: " + identity)
-            require(unit == "1" or unit_name(unit) in unit_name(excerpt), "Current method excerpt omits the parameter unit: " + identity)
+            require(unit == "1" or _documented_unit(excerpt, unit), "Current method excerpt omits the parameter unit: " + identity)
         if bindings:
             require(changed <= seen, "Changed parameters are missing from the current method/config bindings")
         previous = model.get("previous_config_ref")
@@ -274,7 +282,8 @@ def check_current_artifacts(root, plan, analysis=None, checkpoint="delivery", *,
             report["warnings"].append("Previous configuration is unavailable; actual parameter changes cannot be confirmed")
         if previous:
             previous_path = file_ref(previous, "current_model.previous_config_ref")
-            require(previous_path != config, "Previous configuration must be a preserved different file")
+            require(previous_path != config and not (exists(previous_path) and exists(config) and previous_path.samefile(config)),
+                    "Previous configuration must be a preserved different file")
         if previous and exists(previous_path) and config_value is not None and parameters is not None:
             previous_value = read(previous_path)
             changed_in_table = set()
@@ -306,6 +315,6 @@ def check_current_artifacts(root, plan, analysis=None, checkpoint="delivery", *,
             report.update(status="failed", parameter_errors_localized=config_value is not None and parameters is not None,
                           bound_parameter_ids=sorted(seen - invalid),
                           verified_parameter_ids=sorted(set(parameters or {}) - invalid))
-    except (OSError, ValueError, TypeError, KeyError, IndexError, csv.Error) as error:
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, csv.Error, ArithmeticError) as error:
         report["issues"].append(str(error))
     return report

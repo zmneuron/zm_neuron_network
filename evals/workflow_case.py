@@ -277,9 +277,14 @@ def describe(root, run_id, version="m1"):
                 dataset("cells", source+"cells.csv", [("cell_id", "text", "1"), ("population", "text", "1"), *[(a, "number", "um") for a in "xyz"]], simulation_id),
                 dataset("rates", "analysis/output/rates.csv", [("cell_id", "text", "1"), ("population", "text", "1"), ("rate_hz", "number", "Hz")], analysis_id, "table")]
     datasets[2].update(input_data_ids=["spikes", "cells"], key_columns=["cell_id"], expected_groups={"cell_id": observed["object_ids"]})
+    observations = {
+        "build": f"已核实 {len(observed['object_ids'])} 个细胞的实例与编号。",
+        "simulate": f"积分 {observed['actual_duration_ms']:g} ms，共送达 {observed['delivered_events']} 个突触事件。",
+        "analyze": f"从全部 {len(rates)} 个细胞的记录复算，平均发放率为 {sum(float(r['rate_hz']) for r in rates)/len(rates):.6g} Hz。",
+    }
     steps = [{"id": s, "title": s, "method_ref": "docs/model_spec.md", "required": True, "status": "complete", "depends_on": [] if s == "build" else ["build"] if s == "simulate" else ["simulate"],
               "input_refs": [source+"config_used.json"], "data_ids": ["cells"] if s == "build" else ["spikes"] if s == "simulate" else ["rates"], "figure_ids": ["rates_figure"] if s == "analyze" else [],
-              "check_refs": ["analysis/output/check.json" if s == "analyze" else source+"model_check.json"], "observation": "Actual generated data checked in this synthetic workflow"} for s in ("build", "simulate", "analyze")]
+              "check_refs": ["analysis/output/check.json" if s == "analyze" else source+"model_check.json"], "observation": observations[s]} for s in ("build", "simulate", "analyze")]
     manifest = {"schema_version": 2, "plan_id": "synthetic-plan", "model_version": version, "analysis_id": analysis_id, "report": "docs/results.md",
                 "command": analysis_run["command"] if isinstance(analysis_run["command"], str) else json.dumps(analysis_run["command"]), "statistical_unit": "one synthetic network; cells are not independent networks",
                 "runs": [{"run_id": simulation_id, "record": source+"run.json"}, {"run_id": analysis_id, "record": "analysis/output/run.json"}],

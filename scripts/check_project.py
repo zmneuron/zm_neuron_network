@@ -10,12 +10,12 @@ import check_elements
 import check_model
 import check_outputs
 from current_project import resolve_current_plan, check_current_artifacts
-from check_records import fingerprint, local, read, require, verify_check, verify_run, RUN_SCHEMA
+from check_records import consistent_review, csv_records, fingerprint, local, read, require, verify_check, verify_run, RUN_SCHEMA
 from delivery_response import check_reproduction
 from study_design import check_study_design
 
 
-CHECK_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, csv.Error)
+CHECK_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError, csv.Error)
 
 
 def ids(value, label, empty=False):
@@ -26,9 +26,9 @@ def ids(value, label, empty=False):
 
 
 def table(path, key):
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    result = {row[key]: row for row in rows}
+    rows = list(csv_records(path, {key}))
+    result = {row[key].strip(): row for row in rows}
+    require("" not in result, f"Empty {key}: {path}")
     require(len(result) == len(rows), f"Duplicate {key}: {path}")
     return result
 
@@ -109,7 +109,8 @@ def _file_checks(root, plan, phase, checklist, report):
 
     try:
         analysis = bound_record("analysis")
-        require(analysis.get("schema_version") == 2, f"{files['analysis']}: unsupported analysis schema for this task")
+        require(type(analysis.get("schema_version")) is int and analysis["schema_version"] == 2,
+                f"{files['analysis']}: unsupported analysis schema for this task")
         outputs = check_outputs.check_project(root, files["analysis"])
     except CHECK_ERRORS as error:
         analysis = None
@@ -192,7 +193,7 @@ def check_structure(project, plan_path="docs/task_plan.json", phase="implemented
             steps = ids(requirement.get("step_ids"), f"{identity}.step_ids")
             results = ids(requirement.get("result_ids"), f"{identity}.result_ids")
             require(items <= set(coverage) and mids <= set(modules) and pids <= set(parameters), f"Unknown task requirement references: {identity}")
-            require(all(coverage[item]["handling"] != "not_applicable" for item in items), f"Task-required item waived: {identity}")
+            require(all(coverage[item]["handling"].strip() != "not_applicable" for item in items), f"Task-required item waived: {identity}")
             linked_modules = {mid for item in items for mid in check_elements.parts(coverage[item]["module_ids"])}
             require(mids <= linked_modules, f"Task modules are not linked to required elements: {identity}")
             module_parameters = {p for mid in mids for p in modules[mid].get("parameter_ids", [])}
@@ -239,6 +240,7 @@ def check_structure(project, plan_path="docs/task_plan.json", phase="implemented
 import review_project
 
 
+@consistent_review
 def check_project(project, plan_path="docs/task_plan.json", phase="implemented", checklist=None, skill=None, *, historical=False):
     root = Path(project).resolve()
     report = check_structure(root, plan_path, phase, checklist, historical=historical)

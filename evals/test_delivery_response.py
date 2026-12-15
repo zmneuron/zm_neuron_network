@@ -83,6 +83,20 @@ class DeliveryFileChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs from the freshly reviewed"):
             self.check()
 
+    def test_supplied_text_must_match_the_reviewed_sections_even_if_both_files_are_edited(self):
+        self.delivery["response_text"] = self.delivery["parts"][0]["response_excerpt"]
+        self.replace_file(self.delivery["response_text"])
+        with self.assertRaisesRegex(ValueError, "ordered sections"):
+            self.check(source_kind="supplied_sent")
+
+    def test_one_section_cannot_hide_the_next(self):
+        for opening in ("<!--", "~~~", '<span hidden>'):
+            with self.subTest(opening=opening):
+                draft = copy.deepcopy(self.delivery)
+                draft["parts"][0]["response_excerpt"] += "\n" + opening
+                with self.assertRaisesRegex(ValueError, "跨段标记"):
+                    check_presentation(draft, self.plan, self.analysis)
+
     def test_dropped_progress_table_is_rejected(self):
         self.replace_file(self.delivery["response_text"].replace("| 验证步骤 | 状态 |\n|---|---|\n| 实际运行 | 已完成 |\n| 独立评价 | 尚不能判断 |", "检查结果见附件。"))
         with self.assertRaisesRegex(ValueError, "differs from the freshly reviewed"):
@@ -129,7 +143,9 @@ class DeliveryFileChecks(unittest.TestCase):
                 check_presentation(changed, self.plan, self.analysis)
 
     def test_hidden_model_name_does_not_count(self):
-        for hidden in ("<!-- 电导型LIF点神经元 -->", "[方法](电导型LIF点神经元)", "```text\n电导型LIF点神经元\n```"):
+        for hidden in ("<!-- 电导型LIF点神经元 -->", "[方法](电导型LIF点神经元)", "```text\n电导型LIF点神经元\n```",
+                       '<span style="display:none">电导型LIF点神经元</span>', "<!-- 电导型LIF点神经元",
+                       "~~~text\n电导型LIF点神经元", "<script>电导型LIF点神经元</script>"):
             changed = copy.deepcopy(self.delivery)
             changed["parts"][0]["response_excerpt"] = "构建八细胞模型。\n" + hidden
             with self.assertRaisesRegex(ValueError, "explicitly name"):
@@ -172,7 +188,8 @@ class ModelFigureCoverageTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="condition_figures_")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "study"
-        created = review_fixture.create(self.root, modern=True)
+        # The condition panels launch up to three additional recorded arms.
+        created = review_fixture.create(self.root, modern=True, budget_limit=4)
         self.plan, self.analysis = created["plan"], created["analysis"]
         self.delivery = self.analysis["completion_review"]["delivery"]
         self.parts = {p["kind"]: p for p in self.delivery["parts"]}
@@ -282,6 +299,14 @@ class ModelFigureCoverageTests(unittest.TestCase):
                 f'<svg xmlns="http://www.w3.org/2000/svg" width="330" height="175">{labels_svg}{bars}</svg>', encoding="utf-8")
         for step in self.analysis["construction_steps"]:
             step.setdefault("method_summary", "同一八细胞数据逐细胞取样，用于比较各条件的平均率和静默比例。")
+        if "regulation" in names:
+            # Bind each synthetic plot to the registered arm, including a shared trial table.
+            self.plan["review"]["regulation"] = dict(mode="implementation")
+            def arm(name):
+                return dict(run_ref="results/" + ("protocols" if shared else name) + "/run.json")
+            self.analysis["completion_review"]["regulation"] = dict(
+                status="complete", contexts=[dict(B=arm("run"), D0=arm("pulse"))],
+                freeze=dict(candidate_id="chosen"), candidates=[dict(id="chosen", runs=[arm("treated")])])
         return roles
 
     def publish_response(self):
@@ -380,10 +405,20 @@ class ModelFigureCoverageTests(unittest.TestCase):
             self.check()
 
     def test_visible_value_uses_signed_numeric_tokens(self):
-        for wrong in ("130 Hz", "−30 Hz", "1.30 Hz", "1e30 Hz", "30 Hz/ms", "<!-- 30 Hz -->"):
+        for wrong in ("130 Hz", "−30 Hz", "1.30 Hz", "1e30 Hz", "30 Hz/ms", "30 Hz·s", "<!-- 30 Hz -->",
+                      "<span hidden>30 Hz</span>", "![30 Hz](figure.png)", "~~~\n30 Hz"):
             self.assertFalse(displays_value(wrong, "30 Hz"), wrong)
         self.assertTrue(displays_value("均值为 −1.3e-2 nS。", "-1.3e-2 nS"))
         self.assertTrue(displays_value("| +30 Hz |", "30 Hz"))
+
+    def test_nonzero_tiny_condition_readout_cannot_be_replaced_by_zero(self):
+        from delivery_response import _figure_measurements
+        (self.root / "small.csv").write_text("current\n1e-13\n", encoding="utf8")
+        observed = {("stimulus", "current"): ("run", dict(value=0, condition="pulse",
+                    source=dict(csv_ref="small.csv", column="current", operation="mean")))}
+        figure = dict(condition_measurements={"pulse": dict(comparison_id="stimulus", measurement_id="current")})
+        with self.assertRaisesRegex(ValueError, "复算"):
+            _figure_measurements(self.root, figure, observed, ({"run"}, {"small.csv"}))
 
     def test_version_two_cannot_fall_back_to_historical_figures_or_response_checks(self):
         self.plan["schema_version"] = 2
@@ -586,7 +621,7 @@ class ModelFigureCoverageTests(unittest.TestCase):
         import review_project
         original = self.parts["questions"]["report_excerpt"]
         image = "![data comparison](../analysis/output/comparison.svg)"
-        for replacement in (image[1:], "<!-- " + image + " -->", "`" + image + "`",
+        for replacement in (image[1:], "<!-- " + image + " -->", "`" + image + "`", "<div hidden>" + image + "</div>",
                             "```md\n" + image + "\n```", "![plot](<" + (self.root / self.plot["files"][0]).as_posix() + ">)"):
             with self.subTest(replacement=replacement):
                 self.parts["questions"]["report_excerpt"] = original.replace(image, replacement)

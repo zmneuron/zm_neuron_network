@@ -85,8 +85,21 @@ class ViewerChecks(unittest.TestCase):
         self.assertEqual(result["embedded_images"], 1)
         self.assertEqual(data["model_version"], "m1")
         self.assertEqual(data["mode"], "已保存记录")
+        self.assertTrue(data["review_notes"])
+        self.assertTrue(set(data["review_notes"]).isdisjoint(data["warnings"]))
+        self.assertIn("本次检查范围", page)
         self.assertEqual([s["kind"] for s in data["sections"]], [k for k, _ in build_viewer.PARTS])
         self.assertIn("不持续刷新", data["scope"])
+
+    def test_report_preserves_text_and_values_around_two_tables(self):
+        table = "| 指标 | 结果 |\n|:---|---:|\n| 电压 | −55.6 mV |\n| 试次 | A\\|B |"
+        blocks = build_viewer.report_blocks(f"已核实\n\n{table}\n\n待复查\n\n{table}\n\n范围说明")
+        self.assertEqual([b.get("text") for b in blocks], ["已核实", None, "待复查", None, "范围说明"])
+        self.assertEqual(blocks[1], dict(header=["指标", "结果"], rows=[["电压", "−55.6 mV"], ["试次", "A|B"]]))
+        self.assertEqual(blocks[1], blocks[3])
+        # A malformed or truncated table must never silently drop cells.
+        broken = table + "\n| X | Y | Z |"
+        self.assertEqual(build_viewer.report_blocks(broken), [dict(text=broken)])
 
     def test_export_does_not_modify_any_project_file(self):
         def digests():
@@ -95,6 +108,36 @@ class ViewerChecks(unittest.TestCase):
         before = digests()
         self.create()
         self.assertEqual(before, digests())
+
+    def test_old_model_is_never_displayed_under_the_current_model_title(self):
+        self.change(lambda a: a.update(model_version="other-model", completion_review={"delivery": {
+            "parts": [{"kind": "abstract", "response_excerpt": "old model result"}]}}))
+        result, data, page = self.create()
+        self.assertEqual(result["embedded_images"], 0)
+        self.assertFalse(data["report_uri"])
+        self.assertNotIn("old model result", page)
+        self.assertEqual(data["analysis_id"], "未记录")
+        self.assertFalse(any(r["checked"] or r["kind"] == "step" for r in data["rows"]))
+        self.assertTrue(any("当前模型" in warning for warning in data["warnings"]))
+
+    def test_aborted_or_inconclusive_evaluation_is_not_reported_as_pending_or_supported(self):
+        self.change(lambda a: a.update(completion_review={"axes": {
+            "independent_evaluation": {"status": "inconclusive", "reason": "区间过宽。"}}}))
+        _, data, page = self.create()
+        axis = next(r for r in data["rows"] if r["id"] == "independent_evaluation")
+        self.assertEqual(axis["state"], "inconclusive")
+        self.assertIn("尚不能判断", axis["status_label"])
+        self.assertIn("tested_negative", page)
+        self.assertIn("inconclusive", page)
+        self.assertIn("delivery", data["checkpoint"])
+
+    def test_raster_header_is_not_a_decodable_image(self):
+        path = self.root / "analysis/output/broken.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.change(lambda a: a["figures"][0].update(files=["analysis/output/broken.png"]))
+        result, data, _ = self.create()
+        self.assertEqual(result["embedded_images"], 0)
+        self.assertTrue(data["figures"][0]["unavailable"])
 
     def test_missing_plot_is_not_replaced_or_marked_verified(self):
         (self.root / "analysis/output/rates.svg").unlink()

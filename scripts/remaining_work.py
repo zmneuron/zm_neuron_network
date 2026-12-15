@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import re
 from pathlib import Path
 
-from check_records import finite, fingerprint, local, read, require, verify_run
+from check_records import finite, fingerprint, local, read, require, same_readout, verify_run
 from delivery_response import _visible
 from reader_report import ReaderHTML
 
@@ -249,7 +248,7 @@ def _supported_run(root, plan, analysis, ref):
 
 
 def _reading(root, plan, analysis, source):
-    from review_project import _claim
+    from measurements import verify_claim as _claim
     require(isinstance(source, dict) and source.get("operation") and finite(source.get("value")), "须给出具体的原始取数方法和实测值")
     record = _supported_run(root, plan, analysis, source.get("run_ref"))
     path = local(root, source.get("csv_ref"))
@@ -288,7 +287,8 @@ def _analysis_inputs(root, plan, analysis, record):
 
 def _formal_comparison(root, plan, analysis, item, comparisons):
     import calibration
-    from review_project import _csv_statistic, _target_content
+    from measurements import csv_statistic as _csv_statistic
+    from review_project import _target_content
     identity = item["comparison_id"]
     matching = [r for r in analysis.get("completion_review", {}).get("comparisons", []) if r.get("id") == identity]
     require(len(matching) == 1 and not matching[0].get("historical"), "须引用当前分析内的正式比较：" + str(identity))
@@ -328,7 +328,7 @@ def _formal_comparison(root, plan, analysis, item, comparisons):
                 and source.get("csv_ref") in outputs, "比较的数值没有对应实际运行输出")
         if comparisons is None:
             actual = _csv_statistic(root, source, {local(root, source["csv_ref"])})
-            require(math.isclose(actual, stat["value"], rel_tol=0, abs_tol=1e-9), "比较数值与原始读数不符")
+            require(same_readout(actual, stat["value"]), "比较数值与原始读数不符")
         result.append(dict(source, target_id=stat["id"], run_ref=outputs[source["csv_ref"]], value=stat["value"]))
     return result
 

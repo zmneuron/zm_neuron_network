@@ -8,6 +8,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 from check_records import fingerprint, local, require
+from reader_report import _markdown_body
 
 
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -90,7 +91,7 @@ def _check_labels(labels, name):
 
 
 def _style(declarations):
-    return {k.strip(): v.strip().removesuffix("!important").strip()
+    return {k.strip().lower(): v.strip().lower().removesuffix("!important").strip()
             for part in declarations.split(";") if ":" in part for k, v in [part.split(":", 1)]}
 
 
@@ -126,7 +127,7 @@ def _svg(path):
                 return float(props.get(key, "1").rstrip("%")) == 0
             except ValueError:
                 return False
-        return (props.get("display") == "none" or props.get("visibility") in {"hidden", "collapse"}
+        return (props.get("display", "").lower() == "none" or props.get("visibility", "").lower() in {"hidden", "collapse"}
                 or zero("opacity") or re.fullmatch(r"0(?:\.0+)?(?:px|pt)?", props.get("font-size", "")) is not None
                 or bool(re.search(r"scale\(\s*0(?:\.0+)?(?:\s*[, ]\s*0(?:\.0+)?)?\s*\)", props.get("transform", ""))))
 
@@ -224,13 +225,13 @@ def _model(overview, labels, methods, name):
 
 def _design_text(root, figure, name):
     ref = _str(figure.get("design_ref"), f"{name} 缺少参考图阅读记录 design_ref")
-    document = local(root, ref).read_text(encoding="utf-8-sig")
-    document = re.sub(r"<!--.*?-->|(?ms:^\s*\x60{3}[^\n]*\n.*?^\s*\x60{3}[^\n]*$)", "", document, flags=re.S)
+    document = _markdown_body(local(root, ref).read_text(encoding="utf-8-sig"))
     if "#" in ref:
         anchor = _fold(unquote(ref.split("#", 1)[1])).replace("-", "")
         headings = list(re.finditer(r"(?m)^(#{1,6})[ \t]+(.+)$", document))
-        selected = next((h for h in headings if anchor == _fold(h[2]).replace("-", "")), None)
-        require(selected, f"{name} 的 design_ref 未找到指定的阅读记录段落")
+        matches = [h for h in headings if anchor == _fold(h[2]).replace("-", "")]
+        require(len(matches) == 1, f"{name} 的 design_ref 未找到唯一指定的阅读记录段落")
+        selected = matches[0]
         end = next((h.start() for h in headings if h.start() > selected.start() and len(h[1]) <= len(selected[1])),
                    len(document))
         document = document[selected.start():end]
@@ -248,8 +249,6 @@ def _paper_record(root, figure, name, labels, context):
     # Keep separate table rows and paragraphs separate so two papers cannot be spliced together.
     blocks = re.split(r"\n[ \t]*\n|\n(?=[ \t]*\|)", document)
     table_rows = [line for line in document.splitlines() if line.lstrip().startswith("|")]
-    if not table_rows and "#" in ref:
-        blocks.append(document)
     source = figure.get("literature_figure")
     if source is None:
         # A design_ref pointing to a single reading in the existing figure-plan table is sufficient.
@@ -273,7 +272,11 @@ def _paper_record(root, figure, name, labels, context):
     require(_named_paper(paper), f"{name} 请指明参考论文的作者年份、题名或文献标识")
     require(PANEL.search(panel) or re.fullmatch(r"S?\d+[A-Za-z]?", panel, re.I), f"{name} 请指明原论文图号或具体图版")
     require(comparison and reason, f"{name} 的阅读记录缺少采用的比较或适用理由")
-    require(any(all(_fold(v) in _fold(block) for v in (paper, panel, comparison, reason)) for block in blocks),
+    # "Fig. 5" must not match "Fig. 50", nor "5A" the final characters of "15A".
+    number = re.compile(r"(?<!\d)" + r"\s*".join(map(re.escape, _fold(panel))) + r"(?![a-z0-9])", re.I)
+    require(any(number.search(unicodedata.normalize("NFKC", block))
+                and all(_fold(v) in _fold(block) for v in (paper, comparison, reason))
+                for block in blocks),
             f"{name} 的论文、图号、采用的比较和理由未对应到 design_ref 中同一条阅读记录")
     require(_fold(comparison) != _fold(reason) and not re.fullmatch(r"借鉴|美观|好看|参考|同上|适用|合理|方便|更清楚|与本研究有关", reason)
             and _linked(comparison, " ".join([*labels, context])),
@@ -295,7 +298,7 @@ def check_figure_reading(root, delivery, figures, embedded_paths, model_figure_i
         registered = {local(root, f) for f in figure.get("files", [])}
         own_parts = [p for p in parts if fid in p.get("figure_ids", [])]
         methods = " ".join(p.get("report_excerpt", "") for p in own_parts if p.get("kind") == "methods")
-        result_parts = [p for p in own_parts if p.get("kind") in {"questions", "validation", "comparison", "evaluation"}]
+        result_parts = [p for p in own_parts if p.get("kind") in {"questions", "biological_comparison", "validation", "comparison", "evaluation"}]
         result_figure = bool(result_parts) or (fid != model_figure_id and (figure.get("depiction") == "data_result" or
                            any(p.get("depiction") == "data_result" for p in figure.get("panels", []))))
         context = " ".join([figure.get("caption", ""), *(p.get("report_excerpt", "") for p in result_parts)])

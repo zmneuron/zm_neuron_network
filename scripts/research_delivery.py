@@ -2,16 +2,38 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import re
 from pathlib import Path
+import unicodedata
 
 import claim_sources
 import intervention_contrasts
 import reader_report
+from check_records import csv_number, fingerprint, local, read, same_readout, same_structure
 
 CONTRACT = "zm-research-delivery/1"
+
+
+def _published_interval(excerpt, claim, values, fmt):
+    """Match a complete mean and bounds together, allowing an intervening 95% label."""
+    text = unicodedata.normalize("NFKC", excerpt)
+    unit = unicodedata.normalize("NFKC", claim["unit"])
+    if unit != "1" and not re.search(r"(?<![A-Za-zμ/])" + re.escape(unit) + r"(?![A-Za-z0-9_/^μ·⋅])", text):
+        raise ValueError("Missing or different paired endpoint unit: " + claim["id"])
+    numbers = list(re.finditer(r"(?<![\d.])[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?!\d|\.\d)", text))
+    expected = [format(value, fmt) for value in values]
+    for start, token in enumerate(numbers):
+        if token.group().lstrip("+").lower() != expected[0]:
+            continue
+        rest = numbers[start + 1:]
+        if rest and rest[0].group() == "95" and text[rest[0].end():].lstrip().startswith("%"):
+            rest = rest[1:]
+        if [n.group().lstrip("+").lower() for n in rest[:2]] == expected[1:]:
+            return
+    raise ValueError("Reported mean or paired 95% interval differs: " + claim["id"])
 
 
 def check_published_contrasts(root, reader, claims, calculated):
@@ -22,7 +44,7 @@ def check_published_contrasts(root, reader, claims, calculated):
     html = reader_report.ReaderHTML()
     html.feed(reader_report.path_at(root, reader["html"]).read_text(encoding="utf-8-sig"))
     html.close()
-    bodies = (compact(md), compact("".join(html.texts)))
+    bodies = (compact(reader_report._visible(md)), compact("".join(html.texts)))
     for claim in claims:
         spec = claim["publication"]
         table = spec["pairs_table"]
@@ -37,9 +59,9 @@ def check_published_contrasts(root, reader, claims, calculated):
                 uid = row[spec["unit_column"]]
                 if uid in pairs:
                     raise ValueError("Duplicate published pair for " + uid)
-                pairs[uid] = float(row[spec["difference_column"]])
+                pairs[uid] = csv_number(row[spec["difference_column"]])
         if pairs.keys() != delta["differences"].keys() or any(
-            not math.isclose(pairs[k], v, rel_tol=1e-9, abs_tol=1e-12)
+            not same_readout(pairs[k], v)
             for k, v in delta["differences"].items()
         ):
             raise ValueError("Published paired differences do not match the actual runs: " + claim["id"])
@@ -53,7 +75,6 @@ def check_published_contrasts(root, reader, claims, calculated):
         if style not in ("fixed", "scientific"):
             raise ValueError("Expected fixed or scientific number format")
         fmt = f".{precision}{'e' if style == 'scientific' else 'f'}"
-        numbers = re.findall(r"(?<![\d.])[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\d.])", excerpt)
         vals = (delta["mean"], *delta["ci95"])
         expected = [float(format(x, fmt)) for x in vals]
         threshold = claim.get("minimum_effect", 0) * (1 if claim["direction"] == "higher" else -1)
@@ -61,10 +82,7 @@ def check_published_contrasts(root, reader, claims, calculated):
             for cutoff in (0, threshold):
                 if (value > cutoff) != (rounded > cutoff) or (value < cutoff) != (rounded < cutoff):
                     raise ValueError("Show enough precision to preserve interval interpretation")
-        # Consume in order. Identical rounded values still need separate visible bounds.
-        remaining = iter(numbers)
-        if not all(any(float(n) == value for n in remaining) for value in expected):
-            raise ValueError("Reported mean or paired 95% interval differs: " + claim["id"])
+        _published_interval(excerpt, claim, vals, fmt)
 
 
 def check_plan(plan):
@@ -96,8 +114,77 @@ def check_plan(plan):
     return spec
 
 
-def check(root, plan, analysis):
-    root = Path(root)
+def _selection_uses(root, plan, analysis, selection_sources):
+    """Use the same unit-level selection history in the standalone and project checks."""
+    review = plan["review"]
+    datasets = {item["id"]: item for item in review.get("datasets", [])}
+    if selection_sources is None:
+        from review_project import _selection_sources
+        baseline = {}
+        if review.get("baseline_ref"):
+            path = local(root, review["baseline_ref"])
+            if fingerprint(path) != review.get("baseline_sha256"):
+                raise ValueError("Cannot verify the original dataset and selection records")
+            baseline = read(path)
+            if (baseline.get("plan_id") != plan["plan_id"]
+                    or not same_structure(baseline.get("research_delivery"), review["research_delivery"])):
+                raise ValueError("The registered research delivery contract changed")
+        linked = "final_plan" in baseline and "previous_requirements" in baseline
+        selection_sources = _selection_sources(root, review, baseline, analysis["completion_review"],
+                                               datasets, include_previous=not linked)
+        if linked:
+            from round_followup import prior_selection_sources
+            selection_sources.extend(prior_selection_sources(root, plan, baseline, analysis))
+    uses = []
+    for source in selection_sources:
+        current = datasets.get(source["id"])
+        # prior_selection_sources also returns aliases in the current registry.
+        # Never attach an old cohort's units to a new cohort reusing its short ID.
+        if current is None or any(source.get(key) != current.get(key) for key in ("source_id", "source_ref", "path")):
+            continue
+        use = {"dataset_id": source["id"]}
+        if "observation_ids" in source:
+            use["observation_ids"] = source["observation_ids"]
+        uses.append(use)
+    return uses
+
+
+def _reader_figures(root, analysis, obj, delivery, candidate_plot_ids):
+    registry = claim_sources.indexed(analysis["figures"], "analysis.figures")
+    datasets = claim_sources.indexed(analysis.get("datasets", []), "analysis.datasets")
+    roles = delivery.get("figure_roles") or {}
+    overview = roles.get("model_figure")
+    listed = claim_sources.indexed(obj["figures"], "reader_report.figures")
+    required = {fid for part in delivery.get("parts", []) for fid in part.get("figure_ids", [])}
+    required.update(fid for fid in roles.values() if fid)
+    if not required <= listed.keys():
+        raise ValueError("Rebuild the figures selected for the main report: " + ", ".join(sorted(required - listed.keys())))
+    for fid, fig in listed.items():
+        record = registry.get(fid, {})
+        # Formal analysis records use files[]. Older standalone records used path.
+        files = record.get("files", [record.get("path")])
+        if (not isinstance(files, list) or not files or not record or
+                reader_report.path_at(root, fig["path"]) not in {reader_report.path_at(root, ref) for ref in files}):
+            raise ValueError("Reader figure does not match the analysis: " + fid)
+        if fid == overview and fig["role"] != "overview":
+            raise ValueError("The model overview does not count as a result figure")
+        if fid in roles.values() and fid != overview and fig["role"] != "result":
+            raise ValueError("A condition must refer to a data result: " + fid)
+        if fig["role"] == "result":
+            depiction = record.get("depiction")
+            data_panel = depiction == "mixed" and any(p.get("depiction") == "data_result" for p in record.get("panels", []))
+            if record.get("historical") or (depiction and depiction != "data_result" and not data_panel):
+                raise ValueError("Only current data results count towards the result figures: " + fid)
+            if "files" in record or "data_ids" in record:
+                ids = record.get("data_ids")
+                if not isinstance(ids, list) or not ids or not set(ids) <= datasets.keys():
+                    raise ValueError("Missing declared result data for figure: " + fid)
+    if not set(candidate_plot_ids) <= {fid for fid, f in listed.items() if f.get("axes") and f["role"] == "result"}:
+        raise ValueError("Check the plotted range of every registered candidate scatter plot")
+
+
+def check(root, plan, analysis, *, selection_sources=None):
+    root = Path(root).resolve()
     results = {}
     issues = []
     spec = check_plan(plan)
@@ -109,7 +196,7 @@ def check(root, plan, analysis):
     def run_check(key, fn):
         try:
             result = fn()
-        except (ValueError, KeyError, AttributeError, IndexError, TypeError, OSError) as exc:
+        except (ValueError, KeyError, AttributeError, IndexError, TypeError, OSError, csv.Error, OverflowError) as exc:
             result = {"status": "failed", "issues": [str(exc)]}
         results[key] = result
         if result["status"] != "passed":
@@ -121,9 +208,10 @@ def check(root, plan, analysis):
             "claims": declared, "results": analysis.get("results", []), "datasets": review.get("datasets", []),
             "analysis_datasets": analysis.get("datasets", []), "report": analysis["report"],
             "html_report": completion["reader_report"]["html"],
-            "selection_uses": review.get("selection_uses", []) + completion.get("selection_uses", []),
-            "biological_validation_passed": (review.get("independent_evidence") == "biological"
-                and completion.get("axes", {}).get("independent_evaluation", {}).get("status") == "passed"),
+            "response_text": (completion.get("delivery") or {}).get("response_text"),
+            "selection_uses": _selection_uses(root, plan, analysis, selection_sources),
+            "biological_validation_passed": (review.get("independent_evidence", "biological") == "biological"
+                and completion.get("axes", {}).get("independent_evaluation", {}).get("status") == "supported"),
         })
 
     def contrasts():
@@ -140,7 +228,7 @@ def check(root, plan, analysis):
         for claim in claims:
             definition = planned[claim["id"]]
             if (any(claim.get(k) != definition[k] for k in ("column", "unit", "direction", "endpoint_definition"))
-                    or claim.get("minimum_effect", 0) != definition.get("minimum_effect", 0)):
+                    or not same_structure(claim.get("minimum_effect", 0), definition.get("minimum_effect", 0))):
                 raise ValueError("Intervention hypothesis differs from its registered endpoint or direction")
         if obj.get("model_version", version) != version:
             raise ValueError("Mismatched intervention contrast version")
@@ -153,20 +241,7 @@ def check(root, plan, analysis):
         obj = completion["reader_report"]
         if obj["model_version"] != version or obj["markdown"] != analysis["report"]:
             raise ValueError("Rebuild the report and version named by the adopted analysis")
-        paths = {f["id"]: f["path"] for f in analysis["figures"]}
-        overview = (completion.get("delivery", {}).get("figure_roles") or {}).get("model_figure")
-        for fig in obj["figures"]:
-            if paths.get(fig["id"]) != fig["path"]:
-                raise ValueError(f"Reader figure does not match the analysis: {fig['id']}")
-            if fig["id"] == overview and fig["role"] == "result":
-                raise ValueError("The model overview does not count as a result figure")
-        roles = completion.get("delivery", {}).get("figure_roles") or {}
-        listed = {f["id"] for f in obj["figures"]}
-        checked_axes = {f["id"] for f in obj["figures"] if f.get("axes")}
-        if not set(spec.get("candidate_plot_ids", [])) <= checked_axes:
-            raise ValueError("Check the plotted range of every registered candidate scatter plot")
-        if any(fid and fid not in listed for fid in roles.values()):
-            raise ValueError("Rebuild the figures selected for the main report")
+        _reader_figures(root, analysis, obj, completion.get("delivery") or {}, spec.get("candidate_plot_ids", []))
         return reader_report.check(root, obj)
 
     run_check("claim_sources", sources)
@@ -181,15 +256,11 @@ def main():
     parser.add_argument("--plan", default="docs/task_plan.json")
     args = parser.parse_args()
     root = args.project.resolve()
-    def read(ref):
-        path = (root / ref).resolve()
-        if not path.is_relative_to(root):
-            raise ValueError("File is outside the project")
-        return json.loads(path.read_text(encoding="utf-8-sig"))
     try:
-        plan = read(args.plan)
-        result = check(root, plan, read(plan["files"]["analysis"]))
-    except (ValueError, OSError, KeyError, TypeError) as exc:
+        from current_project import resolve_current_plan
+        plan = read(resolve_current_plan(root, args.plan))
+        result = check(root, plan, read(local(root, plan["files"]["analysis"])))
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         result = {"status": "failed", "issues": [str(exc)]}
     print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     return 0 if result["status"] == "passed" else 1

@@ -19,7 +19,7 @@ PAPER_URL = "https://example.org/article"
 
 def cli(root, *arguments):
     return subprocess.run(
-        [sys.executable, "-X", "utf8", str(SCRIPT), "--root", str(root), *map(str, arguments)],
+        [sys.executable, "-B", "-X", "utf8", str(SCRIPT), "--root", str(root), *map(str, arguments)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -150,6 +150,45 @@ class PublishedSearchTests(unittest.TestCase):
         self.assertTrue(all(m["record"]["access"] == "public" for m in near["matches"]))
         counts = [len(m["missing"]) for m in near["matches"]]
         self.assertEqual(counts, sorted(counts))
+
+    def test_empirical_request_without_adjacent_recordings_excludes_simulations(self):
+        for query in ("measured single cell", "empirical single-cell recordings"):
+            with self.subTest(query=query):
+                result = self.search(query, "--type", "results")
+                self.assertTrue(result["measured_only"])
+                records = {m["record"]["id"] for m in result["matches"]}
+                self.assertIn("o_cell_mensi_fig4_record", records)
+                self.assertNotIn("o_cell_mensi_fig4_model", records)
+
+    def test_full_term_does_not_require_a_second_tag_from_a_word_fragment(self):
+        for phrase, tag in (("离体组织", "ex_vivo"), ("皮层电图", "ecog"), ("伽马节律", "gamma_rhythm")):
+            with self.subTest(phrase=phrase):
+                result = self.search(phrase)
+                self.assertEqual(result["filters"], [tag])
+                self.assertEqual(result["total"], sum(tag in row["tags"]
+                    for table_name in TABLES[:-1] for row in table(CATALOG, table_name)))
+
+    def test_subregion_must_not_be_lost_in_a_broader_term(self):
+        ca1 = self.search("CA1")
+        ca3 = self.search("CA3")
+        self.assertEqual(ca1["filters"], ca3["filters"])
+        self.assertEqual(ca1["text_filters"], ["ca1"])
+        self.assertEqual(ca3["text_filters"], ["ca3"])
+        self.assertNotEqual({m["record"]["id"] for m in ca1["matches"]},
+                            {m["record"]["id"] for m in ca3["matches"]})
+        nearby = self.search("CA1", "--near")
+        self.assertTrue(any(m["missing_text"] == ["ca1"] for m in nearby["matches"]))
+
+    def test_filter_only_search_and_near_retain_exact_matches(self):
+        for option, value, expected in (("--origin", "measured_here", "results"),
+                                        ("--access", "public", "resources"), ("--year", "2020", "papers")):
+            with self.subTest(option=option):
+                result = cli(CATALOG, "search", option, value, "--json", "--near")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = json.loads(result.stdout)["matches"]
+                self.assertTrue(rows)
+                self.assertTrue(all(m["type"] == expected for m in rows))
+        self.assertNotEqual(cli(CATALOG, "search", "--origin", "simulation", "--type", "papers").returncode, 0)
 
 
 class PrepareTests(unittest.TestCase):
@@ -421,6 +460,80 @@ class PrepareTests(unittest.TestCase):
                 run = self.prepare({}, output)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertFalse((self.root / "child").exists())
+
+    def test_sign_and_range_are_not_dropped_when_matching_a_quantity(self):
+        sample = sample_result("p_original")
+        output = self.work / "signed"
+        proposed = [dict(sample, id=key, protocol=condition) for key, condition in (
+            ("o_negative", "−150 pA"), ("o_positive", "+150pA"), ("o_range", "10 – 150 pA"),
+            ("o_larger", "1150 pA"))]
+        prepared = self.prepare({"results": proposed}, output)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        for phrase, key in (("150 pA", "o_positive"), ("-150pA", "o_negative"), ("10-150 pA", "o_range")):
+            with self.subTest(phrase=phrase):
+                result = cli(output, "search", "rhythm " + phrase, "--type", "results", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([m["record"]["id"] for m in json.loads(result.stdout)["matches"]], [key])
+
+    def test_zero_is_a_result_and_replacing_it_needs_a_documented_correction(self):
+        first = self.work / "first"
+        self.assertEqual(self.prepare({"results": [dict(sample_result("p_original"), value=0)]}, first).returncode, 0)
+        correction = dict(id="o_window", value=7)
+        rejected = self.work / "rejected"
+        self.assertNotEqual(self.prepare({"results": [correction]}, rejected, first).returncode, 0)
+        self.assertFalse(rejected.exists())
+        correction.update(replace_fields=["value"], change_note="Published erratum", source=SOURCE + "/correction")
+        fixed = self.work / "fixed"
+        self.assertEqual(self.prepare({"results": [correction]}, fixed, first).returncode, 0)
+        self.assertEqual(table(first, "results")[0]["value"], 0)
+        row = table(fixed, "results")[0]
+        self.assertEqual((row["value"], row["source"]), (7, PAPER_URL))
+        self.assertEqual(row["amendments"], [{"note": "Published erratum", "source": correction["source"]}])
+
+    def test_preparation_and_state_distinguish_same_panel_measurements(self):
+        item = sample_result("p_original")
+        rows = [item, dict(item, id="o_sleep", state="asleep", value="6"),
+                dict(item, id="o_slice", preparation="slice", value="9")]
+        output = self.work / "states"
+        result = self.prepare({"results": rows}, output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(table(output, "results"), rows)
+
+    def test_one_alias_cannot_attach_results_to_the_wrong_paper(self):
+        alias = {"id": "p_alias", "doi": self.paper["doi"]}
+        conflicting = dict(self.paper, id="p_alias", doi="10.1234/other")
+        result = sample_result("p_alias")
+        for label, bad in (("two_papers", [alias, conflicting]),
+                           ("wrong_type", [dict(alias, id="r_recordings")])):
+            with self.subTest(label=label):
+                output = self.work / label
+                run = self.prepare({"papers": bad, "results": [result]}, output)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertFalse(output.exists())
+
+    def test_invalid_or_ambiguous_submissions_do_not_create_an_index(self):
+        item = sample_result("p_original")
+        for label, invalid in (
+            ("malformed_rows", {"papers": {}}),
+            ("invalid_date", {"papers": [dict(self.paper, id="p_other", doi="10.1223/abc", date="20201201")]}),
+            ("bad_doi", {"papers": [dict(self.paper, id="p_bad", doi="10.a/xyz")]}),
+            ("bad_value", {"results": [dict(item, value=float("nan"))]}),
+            ("bad_source", {"results": [dict(item, source="https://host:invalid/resource")]}),
+            ("bad_origin", {"results": [dict(item, origin=["simulation"])]}),
+            ("bad_gap", {"gaps": [dict(id="g_unknown", status="open", conditions="X", keywords="X",
+                                         date="2026-11-25", next="More archives")]}),
+        ):
+            with self.subTest(label=label):
+                output = self.work / label
+                result = self.prepare(invalid, output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(output.exists())
+        source = self.work / "duplicate.json"
+        source.write_text('{"results": [{"id":"o_bad"}], "results": []}', encoding="utf-8")
+        result = cli(self.root, "prepare", source, self.work / "duplicate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.work / "duplicate").exists())
 
 
 if __name__ == "__main__":

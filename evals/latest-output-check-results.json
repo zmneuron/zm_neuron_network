@@ -1,22 +1,22 @@
 {
   "status": "passed",
-  "tests_run": 43,
+  "tests_run": 49,
   "failures": 0,
   "errors": 0,
-  "time_utc": "2026-11-25T05:30:46.310661+00:00",
+  "time_utc": "2026-12-15T08:32:24.501770+00:00",
   "command": [
     "python",
-    ".agents\\skills\\zm_neuron_network\\evals\\test_check_outputs.py",
+    "evals/test_check_outputs.py",
     "--report",
-    "<local_path>/latest-output-check-results.json"
+    "../../results/verified-output-check.json"
   ],
   "python": "3.13.5",
-  "script_sha256": "e4a1ddeae295d3e891ed5a58f6d5fd761674a8250fe46dd4c7242737e7135667",
-  "test_sha256": "a59124bac9153520b730a415518f4003ba0adfd76fa0e0bee81f9c904ca8b259",
+  "script_sha256": "18bca40ffa31c956ec5ea3f6e34aa1cebfb22b511885e8a0256f8046f6f7806f",
+  "test_sha256": "a0e6b14e9f66e683f95234c0cc828ecd52611abe45db7075612f24722a73785f",
   "dependencies_sha256": {
-    "scripts/check_records.py": "3dbde7bce0bbfa484e377cce025d18b46575957382c31b557b06d7de8db0e557",
+    "scripts/check_records.py": "d94088981dde06d61bc1b079a79ab64cf8e9fd69915e79b4d2937c85b67a89e1",
     "evals/record_fixture.py": "89c4674de9c0886a977ba42ef1d1878aaa0f4bba33b1540c53ab3893db5fe8e1",
-    "assets/analysis_manifest.json": "b273494faeecc51ead4a4a17639f9df66f14647793c4144e26f2bcc783d1a6d9"
+    "assets/analysis_manifest.json": "3662b69b0d103145dc3f3f098839280d68967986e687396788ef8861625aabac"
   },
   "scope": "Synthetic output coverage, external/model provenance, figure/design references, CSV values, construction steps and read-only behavior",
   "not_run": [

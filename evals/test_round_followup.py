@@ -382,6 +382,65 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(report["status"], "passed", report)
         self.assertEqual(len({r["run_id"] for r in report["verified"]}), 2)
 
+    def limited_round(self, limit, *, causes=("parameter",), unit="simulator calls"):
+        self.rounds(gains=(2, 3), causes=causes)
+        self.plan["review"]["simulation_budget"] = dict(limit=limit, unit=unit)
+        self.next_capture()
+        self.save("data/two.json", dict(self.base_config, gain=2))
+
+    def test_exhausted_prior_budget_prevents_launch_before_a_driver_can_run(self):
+        self.limited_round(1)
+        with patch("round_followup.subprocess.run", side_effect=AssertionError("driver launched")):
+            with self.assertRaisesRegex(ValueError, "budget exhausted"):
+                execute_followup(self.root, "results/new/run.json", command=self.command("new", "data/two.json"))
+        self.assertFalse((self.root / "results/new").exists())
+
+    def test_pending_simulation_reserves_the_last_call_even_outside_the_default_directory(self):
+        self.limited_round(2)
+        def start(folder, stage):
+            return begin_run(self.root, folder, config=self.base_config, stage=stage, model_version="v1",
+                             code_refs=["model/driver.py"], command=["driver"], environment={"test": 1})
+        pending = start("custom/attempt", "simulation")
+        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+            start("results/duplicate", "simulation")
+        self.assertFalse((self.root / "results/duplicate").exists())
+        self.assertEqual(read(self.root / pending)["status"], "partial")
+        self.assertTrue((self.root / start("results/reanalysis", "analysis")).exists())
+
+    def test_same_slot_is_not_launched_twice_under_another_name(self):
+        self.rounds()
+        self.save("data/two.json", dict(self.base_config, gain=2))
+        first = execute_followup(self.root, "results/new/run.json", command=self.command("new", "data/two.json"))
+        with self.assertRaisesRegex(ValueError, "results/new/run.json"):
+            execute_followup(self.root, "results/again/run.json", command=self.command("again", "data/two.json"))
+        self.assertFalse((self.root / "results/again").exists())
+        self.assertEqual(first["run_id"], execute_followup(self.root, "results/new/run.json")["run_id"])
+
+    def test_analysis_followup_permitted_at_zero_remaining_simulations(self):
+        self.limited_round(1, causes=("observation",))
+        driver = self.root / "model/driver.py"
+        driver.write_text(DRIVER.replace('stage="simulation"', 'stage="analysis"'), encoding="utf-8")
+        result = execute_followup(self.root, "results/post/run.json", command=self.command("post", "data/two.json"))
+        self.assertEqual(result["status"], "run_verified")
+
+    def test_concurrent_simulations_cannot_both_claim_the_last_call(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.limited_round(2)
+        start = Barrier(3)
+        def simulate(name):
+            start.wait(timeout=15)
+            try:
+                return begin_run(self.root, f"results/{name}", config=self.base_config, stage="simulation",
+                    model_version="v1", code_refs=["model/driver.py"], command=["driver"], environment={"test": 1})
+            except ValueError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            outcomes = list(executor.map(simulate, ["a", "b", "c"]))
+        self.assertEqual(outcomes.count("Simulation budget exhausted"), 2, outcomes)
+        self.assertEqual(sum(path.endswith("/run.json") for path in outcomes), 1)
+        self.assertFalse(list(self.root.glob(".simulation-*.lock")))
+
     def test_old_run_wrong_config_partial_and_shell_are_rejected(self):
         self.rounds()
         self.save("data/wrong.json", self.base_config)

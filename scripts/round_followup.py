@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 import json
@@ -18,8 +19,10 @@ import sys
 
 import calibration
 from check_records import (FOLLOWUP_REQUEST, _check_formal_requirements, check_run_parameters, checked_files,
-                           fingerprint, local, read, require, verify_run)
+                           fingerprint, local, read, remaining_calls, require, round_records, verify_run)
 from current_project import resolve_current_plan
+from observation_sources import (source_hashes as _source_hashes, same_source as _same_source,
+                                 observations_overlap as _observations_overlap)
 
 
 ATTRIBUTIONS = frozenset({"data_comparability", "mechanism", "parameter", "observation", "control"})
@@ -275,39 +278,6 @@ def _changed_run(root, old_ref, newer, prior, changed_config):
     return False
 
 
-def _source_files(root, row):
-    paths = set()
-    for ref in [row.get("source_ref"), *row.get("files", [])]:
-        if ref:
-            path = (root / ref.split("#", 1)[0]).resolve()
-            require(path.is_relative_to(root), "Observation file outside project: " + ref)
-            paths.add(path)
-    return paths
-
-
-def _source_hashes(root, row, cache, recorded=None):
-    hashes = set()
-    for path in _source_files(root, row):
-        ref = path.relative_to(root).as_posix()
-        digest = (recorded or {}).get(ref)
-        if path.is_file():
-            if path not in cache:
-                cache[path] = fingerprint(path)
-            require(not digest or cache[path] == digest, "Previously registered observation changed: " + ref)
-            digest = cache[path]
-        if digest:
-            hashes.add(digest)
-        elif row.get("available") and recorded is not None:
-            raise ValueError("Cannot identify the original observation file: " + ref)
-    return hashes
-
-
-def _same_source(root, left, right):
-    return bool(left.get("id") and left["id"] == right.get("id") or
-                left.get("source_id") and left["source_id"] == right.get("source_id") or
-                _source_files(root, left) & _source_files(root, right))
-
-
 def _candidate_files(root, completion):
     """Identify actual input/output bytes of candidates, including rejected candidates."""
     inputs, outputs, run_refs = set(), set(), set()
@@ -509,7 +479,8 @@ def _new_run(root, ref, plan, baseline, old_ids, causes, parameters, batch_index
     if binding is not None:
         require(binding.get("baseline_sha256") == review["baseline_sha256"] and
                 binding.get("previous_analysis_sha256") == baseline["previous_analysis"]["sha256"] and
-                (batch_index is None or binding.get("batch_index") == batch_index),
+                 type(binding.get("batch_index")) is int and binding["batch_index"] >= 0 and
+                 (batch_index is None or binding["batch_index"] == batch_index),
                 "Run was launched for a different previous decision or batch entry")
     config_path = local(root, run["config_ref"])
     require(config_path.parent == path.parent and path.name == "run.json",
@@ -518,17 +489,6 @@ def _new_run(root, ref, plan, baseline, old_ids, causes, parameters, batch_index
         require(local(root, output).is_relative_to(path.parent), "Follow-up output belongs to another run")
     check_run_parameters(read(config_path), parameters)
     return run
-
-
-def _observations_overlap(root, left, right):
-    root = Path(root).resolve()
-    a, b = set(left.get("observation_ids", [])), set(right.get("observation_ids", []))
-    if a and b and a.isdisjoint(b):
-        return False
-    if _same_source(root, left, right):
-        return True
-    cache = {}
-    return bool(_source_hashes(root, left, cache) & _source_hashes(root, right, cache))
 
 
 def _prior_targets(root, item, capture):
@@ -558,7 +518,8 @@ def _scored(root, item, score):
 
 
 def _measurements_from_run(root, item, targets, output_refs):
-    from review_project import _claim, _csv_statistic, json_value
+    from measurements import csv_statistic as _csv_statistic, verify_claim as _claim
+    from review_project import json_value
     values = json_value(root, item["measurements_ref"])
     values = values.get("measurements", values)
     allowed = {local(root, ref) for ref in output_refs}
@@ -1071,6 +1032,17 @@ def _project_argv(root, command):
     return [str(driver), *args]
 
 
+@contextmanager
+def _launch_lock(path):
+    handle = path.open("x", encoding="utf-8")
+    try:
+        with handle:
+            handle.write(str(os.getpid()))
+        yield
+    finally:
+        path.unlink()
+
+
 def execute_followup(project, run_ref, *, batch_index=0, command=None):
     """Verify a completed slot or invoke an explicitly supplied project driver once.
 
@@ -1114,14 +1086,23 @@ def execute_followup(project, run_ref, *, batch_index=0, command=None):
     lock = output.with_name("." + output.name + ".followup.lock")
     # Acquire before launching a driver. A process crash leaves a visible lock;
     # a completed record can always be verified without breaking that lock.
-    with lock.open("x", encoding="utf-8") as handle:
-        handle.write(str(os.getpid()))
-    try:
+    digest = review["baseline_sha256"]
+    batch_lock = root / f".followup-{digest}-{batch_index}.lock"
+    with _launch_lock(batch_lock), _launch_lock(lock):
         if record.exists():
             return receipt(True)
         require(not output.exists(), "Follow-up output directory already exists")
-        started = datetime.now(timezone.utc)
+        runs = round_records(root, digest)
+        for existing, run in runs.values():
+            binding = run.get("round_followup") or {}
+            if run.get("status") == "completed" and binding.get("batch_index") == batch_index:
+                raise ValueError(f"Batch entry already completed; verify its original record: {existing}")
+        available = remaining_calls(baseline, runs)
         stages = ["simulation"] if formal else ["analysis", "simulation"]
+        if available is not None and available <= 0:
+            require(not formal, "Simulation budget exhausted")
+            stages = ["analysis"]
+        started = datetime.now(timezone.utc)
         request = dict(project=str(root), run_ref=run_ref, model_version=plan["model_version"],
                        baseline_ref=review["baseline_ref"], baseline_sha256=review["baseline_sha256"],
                        previous_analysis_sha256=baseline["previous_analysis"]["sha256"],
@@ -1131,8 +1112,6 @@ def execute_followup(project, run_ref, *, batch_index=0, command=None):
         result = receipt(False)
         require(_time(read(record)["started_at_utc"]) >= started, "Driver did not produce a new run")
         return result
-    finally:
-        lock.unlink()
 
 
 def main(argv=None):

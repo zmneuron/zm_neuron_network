@@ -38,6 +38,7 @@ class ReuseChecks(unittest.TestCase):
 
     def test_old_record_is_not_new_review(self):
         self.assertEqual(check_reuse(self.root, {})["status"], "legacy_not_reviewed")
+        self.assertEqual(check_reuse(self.root, {"reuse": None})["status"], "failed")
 
     def test_previous_invocation_check_rejected(self):
         self.entry["update_check"]["invocation_id"] = "round-1"
@@ -58,8 +59,23 @@ class ReuseChecks(unittest.TestCase):
         self.assertEqual(check_reuse(self.root, self.plan)["status"], "passed")
 
     def test_fixed_version_required(self):
-        self.entry["adopted_version"] = "latest"
+        self.entry["status"] = "adapted"
+        for version in ("latest", " MAIN ", "refs/heads/new", "未核实"):
+            with self.subTest(version=version):
+                self.entry["adopted_version"] = version
+                self.assertFails()
+
+    def test_reuse_requires_a_public_source_without_embedded_credentials(self):
+        for source in ("unknown", "https://", "https://name:secret@example.org/repo"):
+            with self.subTest(source=source):
+                self.entry["source_url"] = source
+                self.assertFails()
+
+    def test_offline_update_cannot_claim_current_upstream_version(self):
+        self.entry["update_check"]["status"] = "not_queried_by_request"
         self.assertFails()
+        self.entry["update_check"].pop("current_version")
+        self.assertEqual(check_reuse(self.root, self.plan)["status"], "passed")
 
     def test_unavailable_network_can_keep_fixed_version(self):
         self.entry["update_check"].update(status="unverified", current_version=None, decision="Network unavailable; retain 1.2.3")

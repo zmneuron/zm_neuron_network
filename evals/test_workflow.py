@@ -1,10 +1,15 @@
-"""Execute an isolated synthetic neural workflow and test cross-file failures."""
+"""Check the skill and synthetic workflows (Python 3.11+, NumPy, SciPy, Pillow).
+
+Only the original NWB data example requires h5py. Rendering additional figures
+from calibration or original recordings requires Matplotlib.
+"""
 from __future__ import annotations
 
 import argparse
 import csv
 from datetime import datetime, timezone
 import hashlib
+from importlib import import_module
 import io
 import json
 from pathlib import Path
@@ -20,18 +25,6 @@ sys.path.insert(0, str(SKILL / "scripts"))
 sys.path.insert(0, str(Path(__file__).parent))
 import check_project
 import workflow_case as case
-from test_check_records import RunRecords
-from test_calibration import CalibrationChecks
-from test_review_project import CompletionReviewChecks
-from test_reuse import ReuseChecks
-from test_regulation import RegulationChecks
-from test_progress import ProgressChecks
-from test_viewer import ViewerChecks
-from test_preview import PreviewChecks
-from test_current_project import CurrentModelChecks
-from test_scientific_review import ScientificReviewTests
-from test_delivery_response import DeliveryFileChecks, FreshArtifactReviewChecks, ModelFigureCoverageTests
-from test_execution_contract import ExecutionContractChecks
 
 
 class WorkflowChecks(unittest.TestCase):
@@ -60,7 +53,7 @@ class WorkflowChecks(unittest.TestCase):
         mutation(data); case.dump(self.root, path, data)
         return data
 
-    def fail(self, expected):
+    def assert_rejected(self, expected):
         report = self.check()
         self.assertEqual(report["status"], "failed", report)
         self.assertIn(expected, json.dumps(report))
@@ -80,7 +73,7 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_new_record_contract_does_not_accept_legacy_run(self):
         self.change_json("docs/task_plan.json", lambda p: p.update(run_record_contract="zm-neuron-run/1"))
-        self.fail("Run lacks resolved provenance contract")
+        self.assert_rejected("Run lacks resolved provenance contract")
 
     def test_resolved_records_cover_real_simulation_and_analysis(self):
         root = self.root / "resolved_case"
@@ -107,7 +100,39 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_task_required_feature_cannot_be_omitted(self):
         self.change_json("docs/task_plan.json", lambda p: p["features"].append("lfp"))
-        self.fail("Selected features lack corresponding required elements")
+        self.assert_rejected("Selected features lack corresponding required elements")
+
+    def test_unproduced_table_is_not_the_recorded_result_even_if_check_is_updated(self):
+        root = self.root / "mismatch"
+        case.create(root)
+        case.enable_run_records(root)
+        case.execute(root, "run")
+        case.describe(root, "run")
+        original = root / "analysis/output/rates.csv"
+        other = "analysis/output/alternate.csv"
+        (root / other).write_bytes(original.read_bytes())
+        manifest = json.loads((root / "analysis/output/analysis.json").read_text(encoding="utf-8"))
+        manifest["datasets"][-1]["path"] = other
+        case.dump(root, "analysis/output/analysis.json", manifest)
+        check = json.loads((root / "analysis/output/check.json").read_text(encoding="utf-8"))
+        check["data_sha256"][other] = case.sha(root, other)
+        case.dump(root, "analysis/output/check.json", check)
+        outcome = check_project.check_outputs.check_project(root, "analysis/output/analysis.json")
+        self.assertEqual(outcome["status"], "failed", outcome)
+        self.assertIn("alternate.csv", str(outcome["issues"]))
+
+    def test_resolved_analysis_cannot_claim_a_parent_file_it_did_not_read(self):
+        root = self.root / "undeclared_input"
+        case.create(root)
+        case.enable_run_records(root)
+        case.execute(root, "run")
+        case.describe(root, "run")
+        record = json.loads((root / "analysis/output/run.json").read_text(encoding="utf-8"))
+        record["input_sha256"].pop("results/run/spikes.csv")
+        case.dump(root, "analysis/output/run.json", record)
+        outcome = check_project.check_outputs.check_project(root, "analysis/output/analysis.json")
+        self.assertEqual(outcome["status"], "failed", outcome)
+        self.assertIn("spikes.csv", str(outcome["issues"]))
 
     def test_plan_does_not_require_future_source_files(self):
         self.change_json("model/module_contracts.json", lambda r: [m.update(status="planned", check_refs=[]) for m in r["modules"]])
@@ -118,37 +143,37 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_module_outputs_must_match_step_outputs(self):
         self.change_json("model/module_contracts.json", lambda r: r["modules"][0].update(result_refs=["results/r1/voltage.csv"]))
-        self.fail("Module outputs differ from its step data")
+        self.assert_rejected("Module outputs differ from its step data")
 
     def test_required_result_cannot_be_downgraded(self):
         self.change_json("analysis/output/analysis.json", lambda a: a["results"][0].update(required=False))
-        self.fail("Task-required results were waived")
+        self.assert_rejected("Task-required results were waived")
 
     def test_failed_component_record_blocks_completion(self):
         self.change_json("results/r1/model_check.json", lambda r: r.update(status="failed"))
-        self.fail("Check is not passed")
+        self.assert_rejected("Check is not passed")
 
     def test_changed_code_blocks_stale_result(self):
         with (self.root / "model/cells/dynamics.py").open("a", encoding="utf-8") as handle: handle.write("\n# changed implementation\n")
-        self.fail("Changed artifact")
+        self.assert_rejected("Changed artifact")
 
     def test_changed_config_cannot_reuse_old_outputs(self):
         self.change_json("model/config/model.json", lambda c: c.update(drive_mV=22))
-        self.fail("Check configuration differs from current task")
+        self.assert_rejected("Check configuration differs from current task")
 
     def test_changed_method_requires_plan_review(self):
         with (self.root / "docs/model_spec.md").open("a", encoding="utf-8") as handle: handle.write("New objective: LFP.\n")
-        self.fail("Construction method changed")
+        self.assert_rejected("Construction method changed")
 
     def test_actual_instance_values_are_compared(self):
         self.change_json("results/r1/runtime.json", lambda r: r["parameters"][0]["values"].__setitem__(0, 999))
         self.change_json("results/r1/model_check.json", lambda c: c["data_sha256"].update({"results/r1/runtime.json": case.sha(self.root, "results/r1/runtime.json")}))
-        self.fail("Actual instance differs from configuration")
+        self.assert_rejected("Actual instance differs from configuration")
 
     def test_derivation_is_recomputed(self):
         self.change_json("results/r1/runtime.json", lambda r: r["derivations"][0]["operands"][0].update(value=30))
         self.change_json("results/r1/model_check.json", lambda c: c["data_sha256"].update({"results/r1/runtime.json": case.sha(self.root, "results/r1/runtime.json")}))
-        self.fail("Recomputed derivation disagrees")
+        self.assert_rejected("Recomputed derivation disagrees")
 
     def test_runtime_export_must_be_in_recorded_check(self):
         self.change_json("results/r1/model_check.json", lambda c: c["data_sha256"].pop("results/r1/runtime.json"))
@@ -185,52 +210,105 @@ class WorkflowChecks(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["status"], "passed")
 
 
+def source_digests(root):
+    """Check the tested code, guides and templates, excluding generated results."""
+    paths = [root / "SKILL.md", root / "agents/openai.yaml", root / "evals/requirements.txt",
+             root / "evals/open-source-requirements.txt"]
+    for folder in ("scripts", "assets", "evals", "references"):
+        paths.extend(p for p in (root / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts
+                     and (p.suffix == ".py" or folder != "evals" and
+                          p.suffix in {".html", ".csv", ".json", ".jsonl", ".md", ".tsv", ".svg", ".png", ".excalidraw"}))
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
+
+
+def _identifiers(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _identifiers(item)
+        else:
+            yield item.id()
+
+
+DEPENDENCIES = {"numpy": ("numpy", "array"), "scipy": ("scipy.special", "betaincinv"), "Pillow": ("PIL.Image", "open")}
+
+
+def check_environment():
+    """Import the actual operations used, including compiled modules."""
+    versions, unavailable = {}, {}
+    for package, (module, operation) in DEPENDENCIES.items():
+        try:
+            getattr(import_module(module), operation)
+            versions[package] = import_module(module.partition(".")[0]).__version__
+        except (ImportError, OSError, AttributeError, ValueError) as exc:
+            unavailable[package] = str(exc)
+    if sys.version_info < (3, 11):
+        unavailable["python"] = "Python 3.11 or later is required"
+    return {"python": sys.version.split()[0], "packages": versions, "unavailable": unavailable}
+
+
+def write_report(path, report):
+    if path:
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+    print(json.dumps({k: v for k, v in report.items() if k not in ("test_log", "files_sha256")}, ensure_ascii=False, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-environment", action="store_true", help="Only check dependencies, without running tests")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--workspace", type=Path, help="Optional new isolated directory retaining a passing example")
     args = parser.parse_args()
+    if args.workspace and args.check_environment:
+        parser.error("--workspace requires running the suite")
+    if args.workspace and args.workspace.exists():
+        parser.error("Use a new example directory")
+    if args.report and (args.report.exists() or not args.report.parent.is_dir()):
+        parser.error("Choose a new report file in an existing directory")
+    if args.workspace and args.report and args.workspace.resolve() == args.report.resolve():
+        parser.error("The example and test report require different paths")
+    environment = check_environment()
+    if args.check_environment or environment["unavailable"]:
+        unavailable = bool(environment["unavailable"])
+        report = {"executed_utc": datetime.now(timezone.utc).isoformat(), "command": sys.orig_argv,
+                  "status": "incomplete" if unavailable else "environment_ready",
+                  "environment": environment, "tests_run": 0, "scope": "Dependency check only. No tests were run."}
+        if unavailable:
+            report["next_action"] = "Use Python 3.11+ in an isolated environment with python -m pip install -r evals/requirements.txt"
+        write_report(args.report, report)
+        return 2 if unavailable else 0
     log = io.StringIO()
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                               for cls in (WorkflowChecks, RunRecords, CalibrationChecks, CompletionReviewChecks, ReuseChecks, RegulationChecks, ProgressChecks, ViewerChecks, PreviewChecks,
-                                           CurrentModelChecks, ScientificReviewTests, DeliveryFileChecks, FreshArtifactReviewChecks,
-                                           ModelFigureCoverageTests, ExecutionContractChecks))
-    final_model_suites = ("test_final_model", "test_round_followup", "test_optimization_round_case",
-                         "test_study_design", "test_figure_reading", "test_empirical_calibration",
-                         "test_experiment_inputs", "test_recovery_fraction", "test_intervention_contrasts",
-                         "test_claim_sources", "test_reader_report", "test_research_delivery", "test_delivery_entry",
-                         "test_evidence_index", "test_empirical_candidates", "test_mismatch", "test_fit_allen_voltage",
-                         "test_remaining_work", "test_joint_search")
-    for name in final_model_suites:
-        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(name))
+    before = source_digests(SKILL)
+    # Collect all test modules once, with no manual suite that can drift.
+    suite = unittest.TestLoader().discover(str(SKILL / "evals"), pattern="test_*.py")
+    methods = list(_identifiers(suite))
+    if not methods or len(set(methods)) != len(methods):
+        raise RuntimeError("Workflow discovery yielded no tests or duplicate test methods")
     result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
     retained = None
-    if args.workspace and result.wasSuccessful():
+    success = result.wasSuccessful() and len(methods) == result.testsRun
+    if args.workspace and success:
         args.workspace.mkdir(parents=True, exist_ok=False)
-        case.create(args.workspace); actual = case.execute(args.workspace, "r1"); case.describe(args.workspace, "r1")
-        retained = {"path": str(args.workspace.resolve()), "actual": actual, "check": check_project.check_project(args.workspace)["status"]}
-    files = [*sorted((SKILL / "scripts").glob("*.py")), Path(__file__), Path(case.__file__),
-             Path(__file__).with_name("test_check_records.py"), Path(__file__).with_name("test_calibration.py"),
-             Path(__file__).with_name("test_review_project.py"), Path(__file__).with_name("review_fixture.py"),
-             Path(__file__).with_name("test_reuse.py"), Path(__file__).with_name("test_regulation.py"),
-             Path(__file__).with_name("regulation_case.py"),
-             Path(__file__).with_name("test_progress.py"),
-             Path(__file__).with_name("test_viewer.py"), SKILL / "assets/progress_viewer.html",
-             Path(__file__).with_name("test_preview.py"),
-             *[Path(__file__).with_name(name) for name in ("test_current_project.py", "test_scientific_review.py", "test_delivery_response.py", "test_execution_contract.py")],
-             *[Path(__file__).with_name(name + ".py") for name in final_model_suites],
-             Path(__file__).with_name("optimization_round_case.py"), Path(__file__).with_name("adaptation_transfer_case.py"),
-             SKILL / "assets/experiment_inputs.py",
-             SKILL / "references/element-catalog.json"]
-    report = {"executed_utc": datetime.now(timezone.utc).isoformat(), "command": sys.orig_argv, "status": "passed" if result.wasSuccessful() else "failed",
-              "tests_run": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "test_log": log.getvalue(), "retained_example": retained,
-              "files_sha256": {p.relative_to(SKILL).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
-              "scope": "Maintainer-run real numerical integration, construction, parameter update and reanalysis of a synthetic LIF network; not biological calibration or independent agent evaluation"}
-    if args.report:
-        with args.report.open("x", encoding="utf-8") as handle: json.dump(report, handle, ensure_ascii=False, indent=2)
+        case.create(args.workspace)
+        actual = case.execute(args.workspace, "r1")
+        case.describe(args.workspace, "r1")
+        checked = check_project.check_project(args.workspace)
+        retained = {"path": str(args.workspace.resolve()), "actual": actual, "check": checked["status"]}
+        if checked["status"] != "passed":
+            retained["issues"] = checked.get("issues", [])
+            success = False
+    after = source_digests(SKILL)
+    changed = sorted(key for key in set(before) | set(after) if before.get(key) != after.get(key))
+    status = "failed" if not success or changed else "incomplete" if result.skipped else "passed"
+    report = {"executed_utc": datetime.now(timezone.utc).isoformat(), "command": sys.orig_argv, "status": status,
+              "environment": environment, "tests_discovered": len(methods), "tests_run": result.testsRun, "skipped": len(result.skipped),
+              "failures": len(result.failures), "errors": len(result.errors), "test_log": log.getvalue(),
+              "retained_example": retained, "files_sha256": before, "changed_during_tests": changed,
+              "scope": "Software and synthetic numerical tests. Biological validity and independent task performance require separate assessment."}
     print(log.getvalue())
-    print(json.dumps({k: v for k, v in report.items() if k not in ("test_log", "files_sha256")}, ensure_ascii=False, indent=2))
-    return 0 if result.wasSuccessful() else 1
+    write_report(args.report, report)
+    return 0 if status == "passed" else 1
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ network and cannot prove that an agent actually read a source.
 """
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from check_records import local, require, verify_run
 
 CONTRACT = "zm-neuron-reuse/1"
@@ -23,10 +25,21 @@ def refs(root, values, label, required=False):
         local(root, value)
 
 
+def check_adopted_source(entry):
+    version = entry["adopted_version"].strip().casefold()
+    require(version not in {"latest", "main", "master", "head", "origin/main", "origin/master", "origin/head",
+                            "unknown", "tbd", "未核实", "未知", "待定"} and not version.startswith("refs/heads/"),
+            "Pin the adopted version, not a moving branch or placeholder")
+    raw = entry["source_url"]
+    url = urlsplit(raw)
+    require(url.scheme in {"https", "http", "ftp"} and url.hostname and url.username is None
+            and not any(c.isspace() for c in raw), "Expected a public source URL without credentials")
+
+
 def check_reuse(root, plan):
     """Old projects are explicit legacy; new plans opt in with a contract."""
     value = plan.get("reuse")
-    if value is None:
+    if "reuse" not in plan:
         return {"status": "legacy_not_reviewed", "issues": [],
                 "scope": "No stage-specific reuse record; do not infer review occurred"}
     result = {"status": "failed", "issues": [], "scope": "Recorded decisions and artifact/version links only"}
@@ -48,13 +61,13 @@ def check_reuse(root, plan):
         seen = set()
         for entry in entries:
             identity = nonempty(entry.get("id"), "adoption identity")
-            require(identity not in seen, "Duplicate reuse adoption")
+            require(identity == identity.strip() and identity not in seen, "Duplicate or padded reuse adoption ID")
             seen.add(identity)
             require(entry.get("kind") in KINDS, "Separate research Skill, software, and scientific code/data")
             require(entry.get("stage") in seen_stages, "Adoption stage not reviewed")
             for field in ("module", "source_url", "adopted_version", "license", "owner", "handoff_to"):
                 nonempty(entry.get(field), identity + "." + field)
-            require(entry["adopted_version"].lower() not in {"latest", "main", "master", "head"}, "Pin the adopted version, not a moving branch")
+            check_adopted_source(entry)
             local(root, entry.get("decision_ref"))
             refs(root, entry.get("input_refs"), "input references", True)
             refs(root, entry.get("output_refs"), "output references")
@@ -68,12 +81,15 @@ def check_reuse(root, plan):
             nonempty(update.get("decision"), "update impact/decision")
             if update["status"] not in {"unverified", "not_queried_by_request"}:
                 nonempty(update.get("current_version"), "queried upstream version")
+            if update["status"] == "not_queried_by_request":
+                require(not update.get("current_version"), "Offline checking cannot establish the current upstream version")
             if status in {"run", "validated"}:
                 refs(root, entry.get("output_refs"), "actual outputs", True)
                 refs(root, entry.get("evidence_refs"), "execution evidence", True)
                 if entry["kind"] == "software":
                     run_refs = entry.get("run_refs")
-                    require(isinstance(run_refs, list) and run_refs, "Software run state needs actual run records")
+                    require(isinstance(run_refs, list) and run_refs and len(run_refs) == len(set(run_refs)),
+                            "Software run state needs distinct actual run records")
                     key = nonempty(entry.get("environment_key"), "runtime environment key")
                     outputs = set()
                     for reference in run_refs:

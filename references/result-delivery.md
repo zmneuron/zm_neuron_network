@@ -26,7 +26,11 @@
 
 每条主要干预比较在 `intervention_contrasts.claims[].publication` 登记 `pairs_table`、`unit_column`、`difference_column`、可选的行筛选 `where`、`decimals` 和 `report_excerpt`。逐样本表保存全精度的“有效输入减匹配零作用”差值，列入 `reader_report.tables`。两份报告都写出同一句包含指标、均差、95% 区间与单位的正文，均差、下限和上限按此顺序及指定小数位展示。主要主张可填写“支持”“相反”或“尚未区分”对应的实算结论。
 
-用当前项目的可信绘图和导出命令先完成清洁重建。可单独运行 `python scripts/research_delivery.py --project <工程目录>` 核对上述材料，正式 `review_project.py --checkpoint delivery` 也会读取它们。阅读版检查使用已生成的文件和重建记录。[结果记录模板](../assets/analysis_manifest.json)
+按[阅读版重建](output-manifest.md#从清洁目录重建读者实际打开的报告)从空输出目录生成主表、PNG、Markdown 和 HTML。每幅主图沿用分析清单的图号，从 `analysis.figures[].files` 中选一份实际 PNG 填入 `reader_report.figures[].path`。模型全貌图填 `overview`。示意图和历史图不计入本轮六幅结果图。重建记录使用单独的项目内路径，已有其他用途的文件会保留。
+
+可单独运行 `python scripts/research_delivery.py --project <工程目录>` 复核，正式 `review_project.py --checkpoint delivery` 也会核对这些材料。判断独立性时回查候选比较、逐轮选参和既往研究实际用过的观测对象。计划要求独立生物评价且报告为“支持”时，须对应到符合条件的实测记录。[结果记录模板](../assets/analysis_manifest.json)
+
+主张、公式和数值应在正文可见。图片的替代文字、链接目标、注释、隐藏段落和代码块中的例子不能代替相应说明。程序只能识别常见标记，复杂样式、裁切、图意和正文的科学含义仍须打开成品核对。
 
 ### 中途补充不取消完整交付
 

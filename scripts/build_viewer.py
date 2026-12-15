@@ -17,6 +17,8 @@ import sys
 import xml.etree.ElementTree as ET
 
 from current_project import resolve_current_plan
+from check_records import parse_json
+from reader_report import _visible
 
 MAX_RECORD_BYTES = 3 * 1024 * 1024
 MAX_IMAGE_BYTES = 1024 * 1024
@@ -55,7 +57,7 @@ def limited_bytes(path, limit=MAX_RECORD_BYTES):
 def read_json(root, reference, sources):
     path = inside(root, reference)
     data = limited_bytes(path)
-    value = json.loads(data.decode("utf-8-sig"))
+    value = parse_json(data.decode("utf-8-sig"))
     if not isinstance(value, dict):
         raise ValueError("A project record must be an object")
     sources[path.relative_to(root).as_posix()] = dict(
@@ -69,9 +71,42 @@ def display_text(value):
     """Show narrative safely; render images separately from checked local files."""
     if not isinstance(value, str):
         return ""
-    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", value)
-    value = re.sub(r"\[([^\]]+)\]\((?:<[^>]*>|[^)]*)\)", r"\1", value)
-    return value.strip()
+    return _visible(value).strip()
+
+
+def report_blocks(text):
+    """Split the report's pipe tables without interpreting arbitrary HTML."""
+    def cells(line):
+        value = line.strip()
+        if not (value.startswith("|") and value.endswith("|")):
+            return None
+        return [x.strip().replace(r"\|", "|") for x in re.split(r"(?<!\\)\|", value[1:-1])]
+
+    blocks, lines = [], text.splitlines()
+    def paragraph(start, stop):
+        body = "\n".join(lines[start:stop]).strip()
+        if body:
+            blocks.append(dict(text=body))
+
+    start = i = 0
+    while i + 2 < len(lines):
+        header, divider = cells(lines[i]), cells(lines[i + 1])
+        if (not header or not all(header) or not divider or len(header) != len(divider)
+                or not all(re.fullmatch(r":?-{3,}:?", part) for part in divider)):
+            i += 1
+            continue
+        end = i + 2
+        rows = []
+        while end < len(lines) and (values := cells(lines[end])) is not None:
+            rows.append(values)
+            end += 1
+        if rows and all(len(row) == len(header) for row in rows):
+            paragraph(start, i)
+            blocks.append(dict(header=header, rows=rows))
+            start = end
+        i = end
+    paragraph(start, len(lines))
+    return blocks
 
 
 def image_uri(path):
@@ -102,14 +137,10 @@ def image_uri(path):
                 if "@import" in css.lower() or any(not u.strip().strip("'\"").startswith("#")
                         for u in re.findall(r"url\(([^)]*)\)", css, re.I)):
                     raise ValueError("External SVG styles are not accepted")
-    elif suffix == ".png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("Invalid PNG signature")
-    elif suffix in {".jpg", ".jpeg"} and not data.startswith(b"\xff\xd8\xff"):
-        raise ValueError("Invalid JPEG signature")
-    elif suffix == ".gif" and not data.startswith((b"GIF87a", b"GIF89a")):
-        raise ValueError("Invalid GIF signature")
-    elif suffix == ".webp" and not (data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
-        raise ValueError("Invalid WEBP signature")
+    else:
+        from delivery_response import _raster_image
+        if not _raster_image(path):
+            raise ValueError("图像已损坏或实际格式与扩展名不符。")
     return "data:" + IMAGE_TYPES[suffix] + ";base64," + base64.b64encode(data).decode("ascii"), data
 
 
@@ -145,6 +176,9 @@ def build_viewer(root, output, plan_ref="docs/task_plan.json", checkpoint="deliv
     from show_progress import render_progress, LABELS
     review = review_project.check_review(root, plan_path=plan_ref, checkpoint=checkpoint)
     progress = render_progress(root, plan, analysis, review)
+    if not progress["checks"]["current_inputs"]:
+        # Do not associate stale charts or a previous report with the current plan title.
+        analysis = {}
     rows = []
     for row in progress["rows"]:
         clean = {k: row.get(k) for k in (
@@ -157,12 +191,20 @@ def build_viewer(root, output, plan_ref="docs/task_plan.json", checkpoint="deliv
         rows.append(clean)
     warnings.extend(progress.get("gaps", []))
     warnings.extend("完成检查：" + str(x) for x in review.get("issues", []))
+    notes = list(dict.fromkeys(str(x) for x in review.get("warnings", [])))
 
     figures, image_budget = [], 0
-    for figure in analysis.get("figures", []):
-        if not isinstance(figure, dict):
+    entries = analysis.get("figures", [])
+    seen = set()
+    for figure in entries if isinstance(entries, list) else []:
+        if not isinstance(figure, dict) or not isinstance(figure.get("id"), str) or not figure["id"].strip():
+            warnings.append("有图件缺少编号，未展示。")
             continue
-        item = dict(id=str(figure.get("id", "")), caption=figure.get("caption") or "",
+        if figure["id"] in seen:
+            warnings.append(f"图件编号 {figure['id']} 重复，请核对原始记录。")
+            continue
+        seen.add(figure["id"])
+        item = dict(id=figure["id"], caption=figure.get("caption") or "", historical=figure.get("historical") is True,
                     depiction=figure.get("depiction") or "unspecified", images=[], unavailable=[])
         files = figure.get("files", [])
         for reference in files if isinstance(files, list) else []:
@@ -175,22 +217,29 @@ def build_viewer(root, output, plan_ref="docs/task_plan.json", checkpoint="deliv
                 rel = path.relative_to(root).as_posix()
                 item["images"].append(dict(source=rel, uri=uri))
                 sources[rel] = dict(sha256=hashlib.sha256(raw).hexdigest())
-            except (OSError, ValueError, TypeError, ET.ParseError) as error:
+            except (OSError, ValueError, TypeError, SyntaxError, ET.ParseError) as error:
                 item["unavailable"].append(str(error))
         item["checked_step"] = any(r["checked"] and r["kind"] == "step" and item["id"] in
                                    (r["figure_ids"] or []) for r in rows)
         figures.append(item)
 
-    delivery = analysis.get("completion_review", {}).get("delivery", {})
-    saved_parts = {p.get("kind"): p for p in delivery.get("parts", []) if isinstance(p, dict)}
+    completion = analysis.get("completion_review")
+    delivery = completion.get("delivery") if isinstance(completion, dict) else None
+    delivery = delivery if isinstance(delivery, dict) else {}
+    def objects(value):
+        return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+    saved_parts = {p["kind"]: p for p in objects(delivery.get("parts")) if isinstance(p.get("kind"), str)}
     sections = []
     for kind, title in PARTS:
         part = saved_parts.get(kind, {})
-        sections.append(dict(kind=kind, title=title,
-                             text=display_text(part.get("response_excerpt") or part.get("report_excerpt")),
-                             figure_ids=part.get("figure_ids", []),
+        links = part.get("figure_ids")
+        text = display_text(part.get("report_excerpt") or part.get("response_excerpt"))
+        sections.append(dict(kind=kind, title=title, text=text,
+                             blocks=report_blocks(text) if "\n|" in text else [],
+                             figure_ids=[fid for fid in links if isinstance(fid, str) and fid in seen]
+                                        if isinstance(links, list) else [],
                              equations=[dict(formula=x.get("formula", ""), symbols_units=x.get("symbols_units", ""))
-                                        for x in part.get("equations", []) if isinstance(x, dict)]))
+                                        for x in objects(part.get("equations"))]))
     report_uri = None
     report_ref = analysis.get("report")
     if report_ref:
@@ -210,11 +259,14 @@ def build_viewer(root, output, plan_ref="docs/task_plan.json", checkpoint="deliv
         plan_id=plan.get("plan_id") or "未记录", model_version=plan.get("model_version") or "未记录",
         analysis_id=analysis.get("analysis_id") or "未记录",
         generated_utc=datetime.now(timezone.utc).isoformat(), mode="已保存记录",
-        review_status=review.get("status", "not_reviewed"),
+        checkpoint=checkpoint, review_status=review.get("status", "not_reviewed"),
+        report_complete=any(r["kind"] == "axis" and r["id"] == "delivery" and r["checked"] for r in rows),
         rows=rows, figures=figures, sections=sections,
-        warnings=list(dict.fromkeys(warnings)), sources=sources, report_uri=report_uri,
-        followup_answers=delivery.get("followup_answers", []),
-        scope="此页只读取导出时已保存的记录；不启动仿真、不持续刷新、不证明生物学有效，也不代替六项最终对话交付。",
+        warnings=list(dict.fromkeys(warnings)), review_notes=notes,
+        next_action=display_text(review.get("next_action")) if not review.get("goal_complete") else "",
+        sources=sources, report_uri=report_uri,
+        followup_answers=objects(delivery.get("followup_answers")),
+        scope="此页展示导出时已保存的记录，不启动仿真、不持续刷新。模型能否解释实测结果须结合原始比较判断。",
     )
     template = TEMPLATE.read_text(encoding="utf-8")
     if template.count("@@VIEWER_DATA@@") != 1:
@@ -228,8 +280,8 @@ def build_viewer(root, output, plan_ref="docs/task_plan.json", checkpoint="deliv
         if hashlib.sha256(limited_bytes(inside(root, rel))).hexdigest() != identity["sha256"]:
             raise ValueError("Source changed while building the viewer; export again")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x", encoding="utf-8") as handle:
-        handle.write(html)
+    with output.open("xb") as handle:
+        handle.write(data)
     return dict(output=str(output), bytes=len(data), rows=len(rows), figures=len(figures),
                 embedded_images=sum(len(f["images"]) for f in figures), warnings=len(model["warnings"]),
                 model_version=model["model_version"], plan_id=model["plan_id"], mode=model["mode"],

@@ -19,6 +19,44 @@ class EmpiricalIterationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_attached_output_cannot_become_empirical_by_path_alias(self):
+        for name in ("measured.csv", "computed.csv"):
+            (self.root / name).write_text("value\n1\n", encoding="utf-8")
+        data = dict(id="measured", source_ref="measured.csv", source_id="Local acquisition 42",
+                    kind="biological", role="calibration", available=True, comparable=True, files=["./computed.csv"])
+        model = dict(data, id="computed", source_ref="computed.csv", files=[], kind="model_output")
+        registered = calibration.registered_empirical_datasets([data], [data, model])
+        target = dict(source_ref="computed.csv", data_role="calibration", evidence_type="recording")
+        self.assertFalse(calibration.has_empirical_target(self.root, target, registered))
+        self.assertTrue(calibration.has_empirical_target(self.root, dict(target, source_ref="measured.csv"), registered))
+
+    def test_changed_observation_column_and_missing_panel_do_not_ground_a_target(self):
+        ref = "values.csv"
+        (self.root / ref).write_text("observed,computed\n1,1\n", encoding="utf-8")
+        data = dict(id="test", source_ref=ref, source_id="Local acquisition 42", value_column="observed",
+                    kind="biological", role="calibration", available=True, comparable=True)
+        target = dict(source_ref=ref, data_role="calibration", evidence_type="recording")
+        registered = calibration.registered_empirical_datasets([dict(data, value_column="computed")], [data])
+        self.assertFalse(calibration.has_empirical_target(self.root, target, registered))
+        (self.root / "notes.md").write_text("Illustrative test values.", encoding="utf-8")
+        data.update(source_ref="notes.md#nonexistent-panel", files=[ref], source_id="reference")
+        self.assertFalse(calibration.has_empirical_target(self.root, target, [data]))
+
+    def test_paired_error_rejects_outcome_selection_and_mismatched_cohort(self):
+        from precision import reference_definition
+        from test_final_model import FinalModelTests
+        case = FinalModelTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.register_unit_interval()
+        target, data = case.targets[1], case.plan["review"]["datasets"][1]
+        self.assertEqual(reference_definition(target, {"B": data})["id"], "B")
+        for change in ({"unit_where": {"value": 10}}, {"unit_where": {"phase": "pre"}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reference_definition(target, {"B": dict(data, **change)})
+        with self.assertRaisesRegex(ValueError, "来源编号"):
+            reference_definition(dict(target, source_id="unrelated study"), {"B": data})
+
     def test_software_success_does_not_complete_a_biological_calibration(self):
         fixture.create(self.root)
         plan = fixture.read(self.root, "docs/task_plan.json")

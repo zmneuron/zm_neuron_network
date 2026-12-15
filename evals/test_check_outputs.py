@@ -230,6 +230,54 @@ class OutputChecks(unittest.TestCase):
         self.rows.append(self.rows[0])
         self.fails("Duplicate primary key")
 
+    def test_padded_keys_do_not_create_a_new_independent_unit(self):
+        self.manifest["datasets"][0].pop("expected_groups")
+        self.rows.append([" n1 ", "control", "99", "observed"])
+        self.fails("Duplicate primary key")
+
+    def test_a_nonzero_signal_cannot_become_a_zero_readout(self):
+        self.rows[0][2] = "1e-500"
+        self.fails("Nonzero")
+
+    def test_figure_files_do_not_count_as_data_or_source(self):
+        for wrong in ("table.csv", "plots.py", "results.md"):
+            with self.subTest(wrong=wrong):
+                self.manifest["figures"][0]["files"] = [wrong]
+                self.fails("Figure file")
+
+    def test_same_record_cannot_supply_both_model_and_experiment(self):
+        row = self.add_external_data()
+        row["path"] = "table.csv"
+        self.fails("model and external")
+
+    def test_legacy_run_id_does_not_hide_the_actual_producer_or_its_inputs(self):
+        self.save()
+        runs = {"historic": {"status": "completed"}, "current": dict(record_schema=checker.RUN_SCHEMA,
+            status="completed", output_sha256={"table.csv": "sample"}, input_sha256={})}
+        dataset = dict(path="table.csv", run_ids=["historic"])
+        with self.assertRaisesRegex(ValueError, "producing run"):
+            checker._dataset_files(self.root, {"result": dataset}, runs)
+        dataset.update(run_ids=["historic", "current"], input_data_ids=["input"])
+        data = {"result": dataset, "input": dict(origin="external", path="method.md", run_ids=[])}
+        with self.assertRaisesRegex(ValueError, "absent from its run"):
+            checker._dataset_files(self.root, data, runs)
+        runs["current"]["input_sha256"]["method.md"] = "sample"
+        self.assertEqual(checker._dataset_files(self.root, data, runs)["result"], self.root / "table.csv")
+
+    def test_hardlinks_cannot_relabel_model_outputs_or_stand_in_for_figures(self):
+        self.save()
+        try:
+            (self.root / "alias.csv").hardlink_to(self.root / "table.csv")
+            (self.root / "image.svg").hardlink_to(self.root / "plots.py")
+        except OSError as exc:
+            self.skipTest(f"Hard links unavailable on the test volume: {exc}")
+        runs = {"current": dict(record_schema=checker.RUN_SCHEMA, status="completed",
+                                output_sha256={"table.csv": "sample"}, input_sha256={})}
+        with self.assertRaisesRegex(ValueError, "external evidence"):
+            checker._dataset_files(self.root, {"result": dict(path="alias.csv", origin="external")}, runs)
+        self.manifest["figures"][0]["files"] = ["image.svg"]
+        self.fails("Figure file must differ")
+
     def test_unexpected_condition(self):
         self.rows[0][1] = "unplanned"
         self.fails("Incomplete planned coverage")

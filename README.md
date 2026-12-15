@@ -1,6 +1,6 @@
 # zm_neuron_network
 
-用于计算神经科学建模、复现与优化。从科学问题、实验方案、论文草稿或生物数据选择模型，检索并补充共享文献与电生理资源索引，用实测资料检验预测。
+用于计算神经科学中的神经元与神经网络建模。从科学问题、实验方案、论文或生物记录选择和复现模型，核对文献及数据，运行仿真，联合拟合参数，检验预测，复查或续接已有工程。适用于单细胞、回路和群体模型。
 
 在自己的研究工程中使用。先确定要解释的现象和关键对照，再运行模型。报告用全貌图说明模型怎样建成，用各条件的结果图回答科学问题。
 
@@ -41,4 +41,20 @@ git -C "$env:USERPROFILE\.agents\skills\zm_neuron_network" pull --ff-only
 
 [建模方法](SKILL.md) · [报告模板](assets/results_report.md) · [运行环境与参数](references/host-integration.md) · [更新记录](CHANGELOG.md)
 
-在仓库根目录运行 `python -B -X utf8 evals/test_workflow.py` 可检查软件流程，需要 Python 3.11 或更高版本。[最近一次测试结果](evals/latest-workflow-results.json)
+索引和一般结构检查可只用 Python 标准库。完整软件测试需要 Python 3.11 或更高版本及 [NumPy、SciPy 和 Pillow](evals/requirements.txt)，无需下载实验数据。配对置信区间用 SciPy，完整 PNG 阅读版核对用 Pillow。在技能根目录先检查依赖。环境就绪后运行整套测试。
+
+```sh
+python -B -X utf8 evals/test_workflow.py --check-environment
+python -B -X utf8 evals/test_workflow.py
+```
+
+缺少依赖时，可在独立环境中运行 `python -m pip install -r evals/requirements.txt`，再重新检查。[本版软件测试](evals/latest-workflow-results.json) · [适用范围与独立试用](evals/overall-review.md)
+
+读取 [Allen 原始电压记录](references/fit-recordings.md)还需 h5py，绘制校准或拟合图还需 Matplotlib。要重现两轮合成网络的校准，依次在同一技能根目录运行以下命令。将 `../example-run` 换成一个尚不存在的目录。已有图件需要重画时，在第二条命令后加 `--output analysis/replot` 另存。
+
+```sh
+python -B -X utf8 evals/calibration_case.py --workspace ../example-run
+python -B -X utf8 evals/calibration_figures.py --workspace ../example-run
+```
+
+示例保留单次运行、参数组合、复核结果和全部实算图件。其参考为合成数据，不能用来说明模型已符合生物实测。

@@ -64,6 +64,20 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "未定义.*平均分母"):
             self.value(denominator_floor=.2)
 
+    def test_unit_ratios_are_rounded_only_after_aggregation(self):
+        self.table([["S", "A", 100000000000000001, 1, 0], ["S", "B", -100000000000000000, 1, 0]])
+        self.assertEqual(self.value("mean_of_ratios"), .5)
+        self.assertEqual(self.value("ratio_of_means"), .5)
+
+    def test_no_response_based_filtering_or_silent_underflow(self):
+        for column in ("treated", "reference", "impaired"):
+            with self.subTest(column=column), self.assertRaisesRegex(ValueError, "筛选样本"):
+                self.value(where={column: ROWS[0][HEADER.index(column)]})
+        self.table([["S", "A", "1e-200", "1e200", 0]])
+        for mode in ("ratio_of_means", "mean_of_ratios"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "有限数值范围"):
+                self.value(mode)
+
     def test_refuse_ambiguous_rows_columns_modes_or_floor(self):
         for key, val in (("row_key", []), ("row_key", ["animal", "animal"]), ("row_key", ["treated"]),
                          ("row_key", ["absent"]), ("reference_column", "treated"), ("impaired_column", "reference"),
@@ -113,7 +127,7 @@ class RecoveryTests(unittest.TestCase):
             final_model._statistical_rows(plan, "mV")
 
     def test_adopted_model_recomputes_direct_and_derived_sources_with_declared_units_and_estimand(self):
-        from test_final_model import FinalModelTests, REPEAT
+        from test_final_model import FinalModelTests, REPEAT, TARGETS
 
         for derived in (False, True):
             with self.subTest(derived=derived):
@@ -133,11 +147,13 @@ class RecoveryTests(unittest.TestCase):
                 planned = dict(source(), file="sub/raw.csv", column_unit="Hz")
                 del planned["csv_ref"]
                 selectors = study.plan["requirements"][0]["acceptance"]["comparisons"][0]["selectors"]
+                study.targets[0]["statistic"] = "recovery_fraction"
+                study.dump(TARGETS, {"targets": study.targets})
                 if derived:
                     selectors["fit"]["raw_calculation"] = planned
                 else:
                     selectors["fit"] = planned
-                study.prepare()
+                study.prepare(raw_fit=source(csv_ref=wide) if derived else None)
                 run = read(study.root / REPEAT)
                 fields = {k: dict(type="number", unit="Hz") for k in ("treated", "reference", "impaired")}
                 fields.update({k: dict(type="text", unit="id") for k in ("study", "animal")})
@@ -147,8 +163,10 @@ class RecoveryTests(unittest.TestCase):
                 measured = read(study.root / ref)
                 selector = measured["measurements"]["fit"]["source"]
                 if derived:
-                    self.assertIn("raw_calculation", str(study.check("incomplete")["pending"]))
-                    selector["raw_calculation"] = source(csv_ref=wide)
+                    original = selector.pop("raw_calculation")
+                    study.dump(ref, measured)
+                    self.assertIn("目标统计量 recovery_fraction", str(study.check("failed")["issues"]))
+                    selector["raw_calculation"] = original
                     selector = selector["raw_calculation"]
                 study.dump(ref, measured)
                 self.assertEqual(study.check("passed")["requirements"]["fit"]["outcomes"]["fit/fit"], "passed")

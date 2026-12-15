@@ -95,6 +95,8 @@ d_k(\theta)=\frac{\max\{L_k-\hat y_k(\theta),\,0,\,\hat y_k(\theta)-U_k\}}{s_k},
 
 真实静默时发放率可为 0；依赖尖峰的宽度、ISI 等此时是“无响应而不可定义”，不能凭空填 0。根据目标预先定义此状态是不满足还是本来允许，并使用相应比较器。实现缺记录与真实无响应不能混为一类。近边界不机械重跑所有候选；按方差、精度及影响判断的程度安排预定追加规则，说明区间是种子范围、置信区间还是其他量。
 
+采用 `contained_interval` 时，在观测中填写 `estimate_interval` 与 `interval_meaning`，说明两端数值及含义。区间跨过接受边界时保留点估计和区间，标为未定。此时该项偏差及依赖该项的总误差留空，不能给候选记零误差。若只按点估计判定，沿用事前登记的 `point`。
+
 ### 逐独立单位的 95% 区间
 
 若采用目标是平均预测误差的 95% 区间，且将按预定招募方案获得新动物或新细胞，可在 `paired_error` 的 `precision.expected_ids` 写 `"registered_observation_ids"`。它要求使用所指留出队列的全部编号。开发时如实登记尚未取得的记录、采集条件及纳入方案。正式评价要在查看响应前登记完整单位名单并保存本轮定义，再让冻结模型对这些单位作预测。计算会从逐单位的原始预测与实测重新配对，漏掉一人、重复一个对象或事后缩小名单均不能用于原判定。已有明确编号的可直接登记清单。只有一个独立单位时可报告其误差，平均偏差的区间仍待评价。
@@ -113,7 +115,9 @@ d_k(\theta)=\frac{\max\{L_k-\hat y_k(\theta),\,0,\,\hat y_k(\theta)-U_k\}}{s_k},
 }
 ```
 
-预测表来自指定正式模拟的原始输出。测量的 `source` 沿用 `csv_ref/column/operation/where`，`value` 填该指标的实际点估计。目标的 `source_ref` 指向留出数据的 `observations_ref` 对应的原始 CSV，直接登记原表时用数据集的 `source_ref`。留出登记包括 `kind=biological`、`source_class=measured_record`、`value_column`、可核对的观测单位以及 `observation_ids`。单位沿用 `context.unit`、`fields[观测列].unit` 或随数据冻结的 `measurement_ref`。程序按 `unit_column/unit_where` 读取实测值，按编号逐一配对。每个独立单位在一臂只允许一个值。重号、缺号、更换分层或将留出响应文件读入预测计算，均会阻止该结论。完整项目可省去该目标重复的 `selectors` 项，直接使用目标定义。
+预测表来自指定正式模拟的原始输出。测量的 `source` 沿用 `csv_ref/column/operation/where`，`value` 填该指标的实际点估计。目标的 `source_ref` 指向留出数据的 `observations_ref` 对应的原始 CSV，直接登记原表时用数据集的 `source_ref`。留出登记包括 `kind=biological`、`source_class=measured_record`、`value_column`、可核对的观测单位以及 `observation_ids`。单位沿用 `context.unit`、`fields[观测列].unit` 或随数据冻结的 `measurement_ref`。
+
+程序按 `unit_column/unit_where` 读取实测值，按编号逐一配对。分层条件限定协议、时窗等事前确定的因素。独立单位名单写入 `expected_ids` 或随留出队列登记，不能用 `where` 或 `unit_where` 按对象编号或响应大小挑选样本。每个独立单位在一臂只允许一个值。重号、缺号、更换分层或将留出响应文件读入预测计算，均会阻止该结论。完整项目可省去该目标重复的 `selectors` 项，直接使用目标定义。
 
 同一选项也支持 `operation: "mean"` 和 `"paired_mean"`。前者读取模拟表里每个独立单位的一个数值，后者用 `arm/left/right` 登记模拟表内两臂，按编号求左减右。二者估计模拟单位均值或模拟条件差。生物预测偏差采用上述 `paired_error`。独立单位以事前比较的 `context.statistical_unit` 为准，可使用同名列或后加 `_id` 的列，其他列名在对应的 `context.unit_column` 登记。独立单位内重复的细胞、扫次和时点按事前方法汇总，保留原读数及其与汇总表的关系。具有动物内、中心间等层级依赖时，采用相应的分层分析。[神经科学中的伪重复](https://pmc.ncbi.nlm.nih.gov/articles/PMC2817684/)
 

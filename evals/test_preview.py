@@ -121,6 +121,29 @@ class PreviewChecks(unittest.TestCase):
             self.start(root)
         self.assertEqual(file.read_text(), "KEEP EXISTING")
 
+    def test_replaced_page_is_neither_served_nor_overwritten(self):
+        root = self.project()
+        first = self.start(root)
+        page = root / "docs/viewer/index.html"
+        page.write_text("KEEP EXISTING", encoding="utf8")
+        with self.assertRaises(urllib.error.HTTPError):
+            self.page(first["url"])
+        with self.assertRaisesRegex(ValueError, "not owned|changed"):
+            self.start(root)
+        self.assertEqual(page.read_text(), "KEEP EXISTING")
+
+    def test_ready_means_the_returned_page_matches_the_current_export(self):
+        root = self.project()
+        first = self.start(root)
+        from unittest.mock import patch
+        request = preview.request
+        def mismatch(state, path, payload=None):
+            return b"different HTML" if path == "/index.html" else request(state, path, payload)
+        with patch.object(preview, "request", side_effect=mismatch):
+            with self.assertRaisesRegex(RuntimeError, "page|HTML"):
+                self.start(root)
+        self.assertIn("first planned model", self.page(first["url"]))
+
     def test_foreign_project_service_record_is_rejected(self):
         first = self.project("alpha")
         self.start(first)

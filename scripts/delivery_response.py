@@ -7,11 +7,9 @@ its provenance must be established by the host or the person providing it.
 """
 from __future__ import annotations
 
-import csv
 from difflib import SequenceMatcher
 import hashlib
 import json
-import math
 from pathlib import Path, PureWindowsPath
 import re
 import shlex
@@ -21,7 +19,8 @@ from urllib.parse import unquote
 from xml.etree import ElementTree
 
 from check_model import pointer
-from check_records import fingerprint, local, read, require, verify_run
+from check_records import csv_records, fingerprint, local, parse_json, read, require, same_readout, same_structure, verify_run
+from reader_report import _image_links, _visible
 from recovery_fraction import recovery_columns
 from study_design import ROLES, check_material_intake, primary_readouts, study_conditions
 
@@ -45,15 +44,6 @@ def normalize_response(value):
     return _text(value, "response text").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
-def _visible(value):
-    # Text in comments, code fences, link targets and HTML attributes is not a
-    # displayed explanation. Image alt text/captions and ordinary prose count.
-    value = re.sub(r"<!--[\s\S]*?-->", "", value)
-    value = re.sub(r"(?m)^\s*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\s*\1\s*$", "", value)
-    value = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", value)
-    return re.sub(r"<[^>]*>", "", value)
-
-
 _NUMBER = re.compile(r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
@@ -69,7 +59,7 @@ def displays_value(passage, rendered):
         if token.group().lstrip("+") != number.group().lstrip("+"):
             continue
         tail = body[token.end():]
-        if tail.startswith(suffix) and not (suffix and re.match(r"[A-Za-z0-9_/^μ]", tail[len(suffix):])):
+        if tail.startswith(suffix) and not (suffix and re.match(r"[A-Za-z0-9_/^μ·⋅⁻]", tail[len(suffix):])):
             return True
     return False
 
@@ -117,24 +107,6 @@ def _unique(items, label):
     return found
 
 
-def _image_links(value):
-    """Return displayed Markdown images, ignoring comments and literal Markdown examples."""
-    text = re.sub(r"<!--[\s\S]*?(?:-->|$)", "", value)
-    lines, fence = [], ""
-    for line in text.splitlines():
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-        elif marker:
-            fence = marker[1]
-        elif not line.startswith(("    ", "\t")):
-            lines.append(line)
-    rendered = re.sub(r"(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)", "", "\n".join(lines))
-    pattern = r'(?<!\\)!\[((?:\\.|[^\]\\\n])*)\]\(\s*(?:<([^>\n]+)>|((?:[^\s()\\]|\\.|\([^()\s]*\))+))(?:\s+["\'][^\n]*?["\'])?\s*\)'
-    return [(angle or simple, alt) for alt, angle, simple in re.findall(pattern, rendered)]
-
-
 def _svg_marks(svg):
     """Return displayed drawing elements, excluding definitions and hidden subtrees."""
     tag = svg.tag.rsplit("}", 1)[-1]
@@ -156,6 +128,21 @@ def _svg_marks(svg):
 
 def _raster_image(path):
     suffix = path.suffix.lower()
+    try:
+        from PIL import Image
+    except ImportError:
+        pass  # The lightweight progress page can still use container checks.
+    else:
+        try:
+            with Image.open(path) as img:
+                if img.format != {".jpg": "JPEG", ".jpeg": "JPEG"}.get(suffix, suffix[1:].upper()):
+                    return False
+                img.verify()
+            with Image.open(path) as img:
+                img.convert("RGBA")  # Force pixel decoding, including compressed image data.
+            return True
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return False
     with path.open("rb") as stream:
         head = stream.read(32)
         if suffix == ".png":
@@ -325,10 +312,9 @@ def _question_source(root, source, used, plotted, selections, qid):
         return all(str(row.get(k)) == str(v) for k, v in where.items())
     if any(matches(target, where) for where in filters):
         return  # The plotted selection includes all rows used by this claim.
-    with local(root, ref).open(encoding="utf-8-sig", newline="") as stream:
-        selected = (r for r in csv.DictReader(stream) if matches(r, target))
-        require(filters and all(any(matches(row, where) for where in filters) for row in selected),
-                "科学问题引用的图未展示该题定量结论所用的原始行列：" + qid)
+    selected = (r for r in csv_records(local(root, ref), [*columns, *target]) if matches(r, target))
+    require(filters and all(any(matches(row, where) for where in filters) for row in selected),
+            "科学问题引用的图未展示该题定量结论所用的原始行列：" + qid)
 
 
 def _question_text(group, answers, choice, parts, used, descriptions):
@@ -343,7 +329,7 @@ def _question_text(group, answers, choice, parts, used, descriptions):
         statements[key] = [_folded(t) for t in (answer, conclusion) if isinstance(t, str) and t.strip()]
     passages = {}
     for field in ("report_excerpt", "response_excerpt"):
-        paragraphs = [_visible(p) for p in re.split(r"\n\s*\n", questions[field])]
+        paragraphs = re.split(r"\n\s*\n", _visible(questions[field]))
         answered = [p for p in paragraphs if any(s in _folded(p) for s in statements[qid])]
         require(answered, "科学问题的直接回答须出现在报告和答复的结果段：" + qid)
         if len(groups) == 1:
@@ -366,7 +352,7 @@ def _question_text(group, answers, choice, parts, used, descriptions):
                     passages[field].append(paragraph)
         if choice is not None:
             # Only this question's answer and figures provide its local context; the methods may be shared.
-            methods = [_visible(p) for p in re.split(r"\n\s*\n", parts["methods"][field])]
+            methods = re.split(r"\n\s*\n", _visible(parts["methods"][field]))
             methods.extend(s for fid in parts["methods"].get("figure_ids", [])
                            for s in descriptions.get(("methods", field, fid), ()))
             labels = [s for fid in used for s in descriptions.get(("questions", field, fid), ())]
@@ -620,7 +606,7 @@ def _figure_measurements(root, figure, observed, plotted):
     require(isinstance(selections, dict), "图件的 condition_measurements 须按条件列出已有观测")
     if not selections:
         return {}
-    from review_project import _csv_statistic
+    from measurements import csv_statistic as _csv_statistic
 
     result = {}
     for name, link in selections.items():
@@ -633,15 +619,14 @@ def _figure_measurements(root, figure, observed, plotted):
                 "图件的条件、实际运行或取数文件与登记的观测不一致：" + name)
         path = local(root, source["csv_ref"])
         value = _csv_statistic(root, source, {path})
-        require(isinstance(row.get("value"), (int, float)) and math.isclose(value, row["value"], rel_tol=1e-9, abs_tol=1e-9),
+        require(same_readout(value, row.get("value")),
                 "图件的条件读数未能从登记的原始行列复算：" + name)
         where = {k: str(v) for k, v in source.get("where", {}).items()}
         # Equivalent predicates on the same rows are one observation, even if their labels differ.
         rows = hashlib.sha256()
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            for index, fields in enumerate(csv.DictReader(stream)):
-                if all(fields.get(key) == val for key, val in where.items()):
-                    rows.update(index.to_bytes(8, "big"))
+        for index, fields in enumerate(csv_records(path, where)):
+            if all(fields.get(key) == val for key, val in where.items()):
+                rows.update(index.to_bytes(8, "big"))
         result[name] = source, (path, _observed_columns(source), rows.digest())
     return result
 
@@ -775,6 +760,12 @@ def check_presentation(delivery, plan, analysis, *, root=None):
     for field in ("report_excerpt", "response_excerpt"):
         content = _visible(_text(abstract.get(field), "abstract " + field))
         require(name in content, "Abstract does not explicitly name the current neuron/model: " + name)
+        # A comment, code fence or hidden block can start in one section and swallow the next.
+        excerpts = [_text(part.get(field), field).strip() for part in parts]
+        joined = "\n\n".join(excerpts)
+        require(_visible(joined).split() == " ".join(_visible(p) for p in excerpts).split()
+                and _image_links(joined) == [link for p in excerpts for link in _image_links(p)],
+                "跨段标记遮蔽了正文或结果图：" + field)
     figures = _unique(analysis.get("figures", []), "figure")
     checked = []
     for part in parts:
@@ -815,15 +806,7 @@ def check_presentation(delivery, plan, analysis, *, root=None):
     return {"status": "passed", "model_name": name, "checked_figures": sorted(set(checked)), **coverage, "scope": scope}
 
 
-def _same_config(left, right):
-    # JSON numbers can be written as 1 or 1.0. Python also equates True with 1.
-    if type(left) is not type(right):
-        return type(left) in (int, float) and type(right) in (int, float) and left == right
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_same_config(left[key], right[key]) for key in left)
-    if isinstance(left, list):
-        return len(left) == len(right) and all(_same_config(a, b) for a, b in zip(left, right))
-    return left == right
+_same_config = same_structure  # Kept for projects importing this comparison by its original name.
 
 
 def _matches_argv(command, argv):
@@ -835,7 +818,7 @@ def _matches_argv(command, argv):
         return command == argv
     command = _text(command, "reproduction command").strip()
     if command.startswith("["):
-        return json.loads(command) == argv
+        return parse_json(command) == argv
     return command == shlex.join(argv) or (not re.search(r"[&|;<>()$`%!^]", command)
                                            and (command == list2cmdline(argv) or shlex.split(command) == argv))
 
@@ -864,7 +847,7 @@ def _command_config(root, entry, record, cwd):
             require(type(index) is int and 0 < index < len(record["command"]), "Invalid parameter argument index")
             expected = pointer(effective, field)
             token = record["command"][index]
-            actual = token if isinstance(expected, str) else json.loads(token)
+            actual = token if isinstance(expected, str) else parse_json(token)
             require(_same_config(actual, expected), "Command parameter differs from the resolved configuration: " + field)
         return dict(mode=mode, config_pointers=sorted(arguments), resolved_config_ref=record["config_ref"])
     source = local(root, binding.get("ref"))
@@ -1138,6 +1121,10 @@ def verify_response_file(root, ref, delivery, plan, analysis, *, source_kind="pr
     # it. Keep this result narrowly labelled so a file match cannot be mistaken
     # for independent validation or proof of an actual host send.
     expected = normalize_response(delivery.get("response_text"))
+    if "parts" in delivery:
+        from review_project import compose_response
+        require(expected == normalize_response(compose_response(delivery, plan)),
+                "Saved response text differs from the ordered sections and follow-up answers")
     raw = path.read_bytes()
     actual = normalize_response(raw.decode("utf-8-sig"))
     require(actual == expected,

@@ -12,9 +12,9 @@ from functools import partial
 from heapq import nsmallest
 import math
 from pathlib import Path
-import statistics
 
-from check_records import fingerprint, finite, local, require, verify_run
+from measurements import SCALARS, scalar_statistic
+from check_records import csv_records, fingerprint, finite, local, require, same_readout, verify_run
 
 RUN_CHECKS = {"mechanism_activity", "comparison_design"}
 CROSS_SOURCE_RULES = {"disjoint_sources", "paired_values"}
@@ -50,26 +50,11 @@ def _value(root, selector, data_refs):
     require(isinstance(selector, dict), "A measurement needs a CSV selector")
     path = local(root, selector.get("csv_ref"))
     data_refs.add(path.relative_to(root).as_posix())
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    where = selector.get("where", {})
-    require(isinstance(where, dict), "Invalid scientific measurement selector")
-    rows = [r for r in rows if all(r.get(k) == str(v) for k, v in where.items())]
-    require(rows, "Scientific measurement selector matches no rows")
-    column = _text(selector.get("column"), "measurement column")
-    values = [float(r[column]) for r in rows]
-    require(all(math.isfinite(v) for v in values), "Nonfinite scientific measurement")
     operation = selector.get("operation", "first")
-    if operation == "first":
-        require(len(values) == 1, "A first-value measurement needs exactly one row")
-        result = values[0]
-    elif operation == "mean": result = statistics.mean(values)
-    elif operation == "median": result = statistics.median(values)
-    elif operation == "sum": result = sum(values)
-    elif operation == "zero_fraction": result = sum(v == 0 for v in values) / len(values)
-    else: raise ValueError("Unsupported scientific measurement operation")
+    require(isinstance(operation, str) and operation in SCALARS, "Unsupported scientific measurement operation")
+    result = scalar_statistic(path, selector, operation)
     if "value" in selector:
-        require(finite(selector["value"]) and math.isclose(result, selector["value"], rel_tol=0, abs_tol=1e-9),
+        require(same_readout(result, selector["value"]),
                 "Recorded scientific measurement differs from CSV")
     return result
 
@@ -256,15 +241,9 @@ def _raw_rows(root, plan, check, role, extra_columns, *, runs, listed_runs, data
     finding[role] = dict(source, run_id=run["run_id"])
     where = {key: str(value) for key, value in source.get("where", {}).items()}
     columns = [source["column"], *extra_columns]
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle, strict=True)
-        header = reader.fieldnames or []
-        require(len(header) == len(set(header)) and set(columns + list(where)) <= set(header),
-                f"Missing or ambiguous raw CSV columns in {relative}")
-        for row in reader:
-            require(None not in row and None not in row.values(), f"Malformed raw observation in {relative}")
-            if all(row[key] == value for key, value in where.items()):
-                yield [row[key] for key in columns]
+    for row in csv_records(path, set(columns) | where.keys()):
+        if all(row[key] == value for key, value in where.items()):
+            yield [row[key] for key in columns]
 
 
 def _verify_partial_sources(root, plan, check, refs, capture, runs, listed_runs):

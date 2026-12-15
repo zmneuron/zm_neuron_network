@@ -49,9 +49,17 @@ class ExperimentInputsTest(unittest.TestCase):
         valid = dict(master=3, pool="evaluation", source="stimulus", unit=("a", 1))
         for field, value in (("master", True), ("master", -1), ("source", ""),
                              ("pool", " "), ("unit", []), ("unit", "a"),
-                             ("unit", [""]), ("unit", [False]), ("unit", [1.0])):
+                             ("unit", [""]), ("unit", [False]), ("unit", [1.0]),
+                             ("pool", "evaluation "), ("source", " stimulus"), ("unit", ["a "])):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 input_seed(**{**valid, field: value})
+
+    def test_malformed_surrogate_pair_cannot_alias_a_real_label(self):
+        arguments = dict(master=3, pool="evaluation", source="stimulus")
+        direct = input_seed(**arguments, unit=["细胞 \U0001f400"])
+        self.assertEqual(direct, input_seed(**arguments, unit=["细胞 " + chr(0x1f400)]))
+        with self.assertRaises(ValueError):
+            input_seed(**arguments, unit=["细胞 \ud83d\udc00"])
 
     def test_two_explanations_under_a_frozen_paired_protocol(self):
         from adaptation_transfer_case import compare

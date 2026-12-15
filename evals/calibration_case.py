@@ -249,7 +249,6 @@ def experiment(root, prior_calls=0):
                    original_preserved=True,all_simulations_completed=all(r["status"]=="completed" for r in ledger),
                    minimum_delivered_events=min(r["delivered_events"] for r in ledger),
                    role_boundary="new amplitude and network seeds; no independent biological data or new protocol type")
-    dump(root,"results/summary.json",summary)
     table(root,"analysis/output/candidates.csv",[dict(id=c["id"],phase=c["phase"],drive_mV=c["config"]["drive_mV"],tau_ms=c["config"]["tau_ms"],
                                                       status=c["report"]["status"],max_violation=c["report"]["max_required_violation"],centre_score=c["centre_score"]) for c in candidates])
     rows = []
@@ -259,6 +258,22 @@ def experiment(root, prior_calls=0):
             rows.append(dict(candidate=c["id"],phase=c["phase"],target=key,value=obs["value"],reference=target["reference_value"],
                              difference=obs["value"]-target["reference_value"],unit=target["unit"],replicates=json.dumps(obs["replicates"])))
     table(root,"analysis/output/comparisons.csv",rows)
+    # Record plot inputs before marking the experiment complete. Rendering is
+    # optional and must not import Matplotlib in the numerical controller.
+    summary["figure_inputs"] = "results/figure_inputs.json"
+    sources = [root / name for name in (
+        "docs/calibration_plan.json", "docs/calibration_targets.json", "model/adopted.json",
+        "results/selection_frozen.json", "results/ledger.json", "analysis/output/candidates.csv",
+        "analysis/output/comparisons.csv"
+    )]
+    sources.extend((root / "results/candidates").glob("*.json"))
+    for entry in ledger:
+        folder = (root / entry["record"]).parent
+        sources.extend(folder / name for name in ("cells.csv", "connections.csv", "spikes.csv"))
+    inputs = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sources)}
+    dump(root, summary["figure_inputs"], inputs)
+    summary["figure_inputs_sha256"] = hashlib.sha256((root / summary["figure_inputs"]).read_bytes()).hexdigest()
+    dump(root,"results/summary.json",summary)
     return summary
 
 

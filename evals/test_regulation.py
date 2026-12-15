@@ -18,8 +18,9 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from regulation_case import create, dump
-from check_regulation import check_regulation, evaluate, regulation_scope, is_improvement, build_summary
-from check_records import fingerprint, read
+from check_regulation import (_action_changed, _rank_candidates, build_summary, check_regulation,
+                              csv_value, evaluate, is_improvement, observation_shape, regulation_scope)
+from check_records import begin_run, finish_run, fingerprint, read
 
 
 class RegulationChecks(unittest.TestCase):
@@ -125,6 +126,47 @@ class RegulationChecks(unittest.TestCase):
         for c in self.spec["contexts"]:c["values"]["control.amplitude"]=0.
         self.assertRejected("disjoint")
 
+    def test_context_may_not_replace_a_whole_control_object(self):
+        self.spec["context_paths"].append("control")
+        for context in self.spec["contexts"]:
+            context["values"]["control"] = dict(amplitude=0, selectivity=0)
+        self.assertRejected("disjoint")
+
+    def test_seed_spelling_does_not_create_independent_confirmation(self):
+        search, _, confirmation = self.spec["contexts"]
+        confirmation["values"]["seed"] = float(search["values"]["seed"])
+        self.assertRejected("same seed/condition")
+
+    def test_freeze_does_not_equate_boolean_with_numeric_parameter(self):
+        self.record["freeze"]["parameters"]["selectivity"] = True
+        self.assertRejected("Frozen control combination changed")
+
+    def test_an_incomplete_record_does_not_finalize_on_its_own(self):
+        self.record["status"] = "incomplete"
+        result = self.check()
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["status"], "incomplete")
+
+    def test_search_cannot_mix_model_versions_even_with_same_code(self):
+        obs = self.record["candidates"][0]["runs"][0]
+        ref = self.root / obs["run_ref"]
+        dump(ref, dict(read(ref), model_version="unrelated"))
+        result = check_regulation(self.root, self.plan, self.analysis, "results")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("version", str(result["issues"]))
+
+    def test_selection_must_follow_the_actual_metric_analysis(self):
+        obs = self.record["candidates"][0]["runs"][0]
+        ref = begin_run(self.root, "analysis/post_selection", stage="analysis", model_version="synthetic-regulation/1",
+                        config={"calculation": "identity"}, code_refs=["model/experiment.py"], command=["python", "model/experiment.py"],
+                        environment={"purpose": "synthetic test"}, parents=[obs["run_ref"]])
+        output = "analysis/post_selection/rates.csv"
+        shutil.copyfile(self.root / obs["metrics"]["target_rate"]["csv_ref"], self.root / output)
+        finish_run(self.root, ref, [output])
+        obs["analysis_run_ref"] = ref
+        obs["metrics"]["target_rate"]["csv_ref"] = output
+        self.assertRejected("Freeze precedes results")
+
     def test_surrogate_prediction_cannot_be_selected(self):
         self.record["candidates"][3]["kind"]="surrogate"
         self.assertRejected("Surrogate/counterfactual")
@@ -166,6 +208,23 @@ class RegulationChecks(unittest.TestCase):
     def test_posthoc_readout_change_cannot_pass(self):
         self.record["candidates"][3]["runs"][0]["metrics"]["protected_rate"]["where"]={"group":"target"}
         self.assertRejected("observation/row selection changed")
+
+    def test_a_file_label_cannot_override_the_actual_observation_path(self):
+        actual = self.record["candidates"][3]["runs"][0]["metrics"]["target_rate"]
+        outputs = {actual["csv_ref"]: "nested/rates.csv"}
+        self.assertEqual(observation_shape(actual, outputs)["file"], "nested/rates.csv")
+        with self.assertRaisesRegex(ValueError, "file label"):
+            observation_shape(dict(actual, file="rates.csv"), outputs)
+
+    def test_ambiguous_csv_cells_and_endpoint_selection_are_rejected(self):
+        ref = "table.csv"
+        source = dict(csv_ref=ref, column="value")
+        for table in ("group,value,value\nA,100,1\n", "group,value\nA,1,2\n", "group,value\nA\n"):
+            (self.root / ref).write_text(table, encoding="utf-8")
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                csv_value(self.root, source, {ref})
+        with self.assertRaisesRegex(ValueError, "row selector"):
+            observation_shape(dict(source, where={"value": 1}))
 
     def test_unbound_actual_csv_change_cannot_pass(self):
         ref=self.record["candidates"][3]["runs"][0]["metrics"]["target_rate"]["csv_ref"]
@@ -228,6 +287,22 @@ class RegulationChecks(unittest.TestCase):
         self.assertEqual(len(result["action_checks"]),6)
         self.assertEqual(result["actual_simulation_calls"],19)
 
+    def test_action_matching_requires_distinct_settings_and_a_common_background(self):
+        rows = [("one", "A", dict(x=1, y=0), dict(x=0)),
+                ("again", "A", dict(x=1, y=0), dict(x=2)),
+                ("different context", "B", dict(x=2, y=0), dict(x=1)),
+                ("different other setting", "A", dict(x=2, y=1), dict(x=1))]
+        self.assertFalse(_action_changed(rows, "x", ["x", "y"]))
+        rows.append(("matched", "A", dict(x=2, y=0), dict(x=1)))
+        self.assertTrue(_action_changed(rows, "x", ["x", "y"]))
+
+    def test_diagnostic_ranking_prefers_a_feasible_nonzero_setting(self):
+        rows = {str(x): dict(valid=True, parameters={"x": x}, distance=x, feasible=x != 1, effective=False)
+                for x in (0, 1, 2)}
+        self.assertEqual(_rank_candidates(rows, {(1,), (2,)}, ["x"]), (["2"], False))
+        rows["2"]["feasible"] = False
+        self.assertEqual(_rank_candidates(rows, {(1,), (2,)}, ["x"]), (["1", "2"], False))
+
     def test_separate_delivery_checks_must_actually_run(self):
         self.load_case("separate_paths");self.record["action_checks"]=[]
         self.assertRejected("action-path checks are missing")
@@ -236,6 +311,24 @@ class RegulationChecks(unittest.TestCase):
         metrics={m["id"]:m for m in self.spec["metrics"]}
         values=dict(target_rate=30.,protected_rate=30.,burden=0.)
         with self.assertRaisesRegex(ValueError,"undefined"):evaluate(values,values,metrics,self.spec["selection"])
+
+    def test_normalization_must_not_relax_original_bounds(self):
+        metrics = {m["id"]: dict(m, scale=1e15) for m in self.spec["metrics"]}
+        values = dict(target_rate=46., protected_rate=34., burden=10.)
+        result = evaluate(values, dict(target_rate=45.), metrics, dict(minimum_deficit=1e-20))
+        self.assertEqual(result["constraints"], dict(target_rate=False, protected_rate=False, burden=False))
+        self.assertFalse(result["feasible"])
+        self.assertFalse(result["in_reference"])
+
+    def test_regulation_does_not_accept_nonfinite_or_overflowing_distances(self):
+        metrics = {m["id"]: m for m in self.spec["metrics"]}
+        values = dict(target_rate=30., protected_rate=30., burden=0.)
+        for value in (float("nan"), float("inf"), True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                evaluate(dict(values, protected_rate=value), dict(target_rate=45.), metrics, self.spec["selection"])
+        metrics["target_rate"]["scale"] = 1e-200
+        with self.assertRaises(ValueError):
+            evaluate(values, dict(target_rate=1e200), metrics, self.spec["selection"])
 
     def test_negative_gain_is_preserved(self):
         metrics={m["id"]:m for m in self.spec["metrics"]}

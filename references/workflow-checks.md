@@ -118,6 +118,10 @@
 
 ## 检查技能本身是否有效
 
+索引和一般结构检查可用 Python 标准库运行。完整测试需要 Python 3.11 或更高版本，以及 [NumPy、SciPy 和 Pillow](../evals/requirements.txt)。使用 `python -B -X utf8 evals/test_workflow.py --check-environment` 可先检查这些依赖。配对区间和 PNG 解码分别用到 SciPy 和 Pillow。读取 Allen 原始 NWB 记录另需 h5py，绘制校准与实测拟合图另需 Matplotlib。维护时从技能目录运行 `python -B -X utf8 evals/test_workflow.py --report <新报告.json>`。脚本按 `evals/test_*.py` 发现测试，检查重复方法、实际执行数、跳过项和测试前后实现或模板是否变动。可加 `--workspace <新目录>` 保留一个可重分析的通过示例。缺少依赖或平台不支持时报告具体缺项。更新程序后重新执行，不能沿用先前版本的测试结论。
+
+分别测试真实行为与程序。用同一份合成材料复核未定方向、已有方案优化、均值与分布冲突、独立评价、无新增预算、中断续接及完整图文交付。独立复算按全部细胞清单统计，保留零发放细胞。对于多备选方向和一项指定的续跑，分别检查有无擅自启动、有无遗漏已授权的计算。两版本在一个问题上答对相同数值，只能说明在该例结果一致。
+
 改动比较实验设计或结果判读时，按[科研质量评分与迁移评测](../evals/model-quality-rubric.md)事先确定受影响的主张、正确对照和可检出的错误。用实际新任务评价所生成模型的质量，并按原始独立单位、资源和判据比较新旧版本。
 
 自动打开与本机页面维护时，工作流测试同时执行 [test_preview.py](../evals/test_preview.py)：使用仅有计划的隔离目录，实际启动 HTTP 服务、更新同一地址、分离两个工程并验证关闭重开，确认不暴露其他工程文件。宿主当前对话打开动作另实际观察页面工程名；脚本测试通过不能代替这一观察。
@@ -126,7 +130,7 @@
 
 调控维护同时执行 [test_regulation.py](../evals/test_regulation.py)，并入现有 `test_workflow.py`。用 [regulation_case.py](../evals/regulation_case.py) 在新隔离目录生成实际多组合运行、B/D0 对照、冻结与确认及图表，检查单一设置、病理偷改、代理预测替代、分项恶化、虚假恢复与范围降级。合成参考只检验运行和复核逻辑，不能证明调控机制、生物学效应或自由建模行为。复现命令与实际覆盖见[调控验证记录](../evals/regulation-review.md)。
 
-实验约束与群体筛选维护时，`test_workflow.py` 同时执行 [test_calibration.py](../evals/test_calibration.py)：检查硬约束不被总分抵消、未知范围/无响应/运行失败的区别、冻结后标准及配置不被替换、累计预算和留出失败处理。需要实际两轮校准时运行 `python -B -X utf8 <skill_dir>/evals/calibration_case.py --workspace <新隔离目录>`；保留模型、逐次配置与原始输出、候选集合、逐项比较、冻结和采用决定。随后用 `python -B -X utf8 <skill_dir>/evals/calibration_figures.py --workspace <该目录>` 生成方法、校准和集合预测图（需 matplotlib、numpy）。该示例是 10 个 LIF 单元的合成参考验证，不代表真实实验校准、整脑区或独立智能体建模能力；失败记录不删除，重试用 `--prior-calls` 承接此前已计调用。
+实验约束与群体筛选维护时，`test_workflow.py` 同时执行 [test_calibration.py](../evals/test_calibration.py)：检查硬约束不被总分抵消、未知范围/无响应/运行失败的区别、冻结后标准及配置不被替换、累计预算和留出失败处理。需要实际两轮校准时运行 `python -B -X utf8 <skill_dir>/evals/calibration_case.py --workspace <新隔离目录>`；保留模型、逐次配置与原始输出、候选集合、逐项比较、冻结和采用决定。随后用 `python -B -X utf8 <skill_dir>/evals/calibration_figures.py --workspace <该目录>` 生成方法、校准和集合预测图（需 matplotlib、numpy）。绘图时优先使用可用的中文字体，`--language zh` 要求中文，`--language en` 可用英文。图件或不同版本的绘图程序已存在时，在原命令后加 `--output analysis/redraw-2` 另存到算例内的新目录。新版算例在计算完成时记录绘图所用文件的校验值，重画前逐一核对。旧例没有校验值时会提示核实范围。运行保存的 `reproduction/evals/calibration_case.py` 时传入另一个全新目录，可独立复算。该示例是 10 个 LIF 单元的合成参考验证，不代表真实实验校准、整脑区或独立智能体建模能力；失败记录不删除，重试用 `--prior-calls` 承接此前已计调用。
 
 维护时先运行可重复的本地工具测试；涉及工作流变化时，再选适用的代表性任务检查产物。现有 [evals.json](../evals/evals.json) 中可优先使用：参数换算任务、虚拟空间网络、仅调研方法任务、带实测记录的校准任务。仅测试其中部分时明确范围。
 

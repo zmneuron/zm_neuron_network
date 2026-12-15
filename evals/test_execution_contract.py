@@ -174,6 +174,7 @@ class ExecutionContractChecks(unittest.TestCase):
         unit = "simulator calls"
         budget = dict(limit=1, consumed=1, previous_consumed=0, round_consumed=1, unit=unit)
         plan = dict(mode="build", review_contract=review_project.CONTRACT, review=dict(delivery_profile="full_model"))
+        plan["review"]["baseline_sha256"] = fingerprint(self.root / "docs/review_start.json")
         capture = fixture.read(self.root, "docs/review_start.json")
         decision = dict(action="stop", reason="The required comparison cannot be run", assessor="reviewer",
                         source_ref=source, source_kind="resource_provider", stop_reason="budget_exhausted",

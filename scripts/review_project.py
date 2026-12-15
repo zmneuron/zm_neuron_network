@@ -6,29 +6,28 @@ activity monitor. Capture is the only mutation; review itself is read-only.
 from __future__ import annotations
 
 import argparse
-import csv
 from datetime import datetime, timezone
 import json
-import math
-import os
+import hashlib
 from pathlib import Path
 import re
 from check_reuse import check_reuse
 from check_regulation import check_regulation, regulation_scope
+from observation_sources import observations_overlap, observation_ids
 from current_project import resolve_current_plan, check_current_artifacts
 from delivery_response import check_presentation, check_reproduction, displays_value, verify_response_file, _visible as visible_text
-from recovery_fraction import FRACTION_UNITS, recovery_from_rows
+from measurements import column_units, csv_statistic as _csv_statistic, verify_claim as _claim
 from scientific_review import check_scientific_review, unavailable_findings
 from study_design import check_study_design
 from show_progress import render_progress
-import statistics
-import tempfile
 import sys
 
 import calibration
 from precision import REGISTERED_OBSERVATIONS
-from check_records import check_captured_design, fingerprint, local, read, require, verify_run
+from check_records import (check_captured_design, consistent_review, counts_calls as is_call_unit, fingerprint, local, parse_json,
+                           json_bytes, publish_bytes, read, require, round_records, same_structure, verify_run)
 
+RECORD_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError)
 CONTRACT = "zm-neuron-review/2"
 LEGACY_CONTRACT = "zm-neuron-review/1"
 SUPPORTED_CONTRACTS = {LEGACY_CONTRACT, CONTRACT}
@@ -65,8 +64,7 @@ def unique(items, key, label):
 
 
 def json_value(root, reference):
-    return json.loads(local(root, reference).read_text(encoding="utf-8-sig"),
-                      parse_constant=lambda x: (_ for _ in ()).throw(ValueError(f"Nonfinite JSON: {x}")))
+    return parse_json(local(root, reference).read_text(encoding="utf-8-sig"))
 
 
 def assessment(root, value, label):
@@ -79,8 +77,16 @@ def assessment(root, value, label):
         local(root, reference)
 
 
-def full_model_task(plan):
+def _plan_fields(plan):
     review = plan.get("review", {})
+    require(isinstance(review, dict), "Invalid plan.review")
+    if "schema_version" in plan:
+        require(type(plan["schema_version"]) is int and plan["schema_version"] in (1, 2), "Unsupported task plan schema")
+    return review
+
+
+def full_model_task(plan):
+    review = _plan_fields(plan)
     return (review.get("final_model_requested") is True or
             review.get("delivery_profile", "full_model") == "full_model" and plan.get("mode") in {"build", "modify"})
 
@@ -112,7 +118,7 @@ def scope_state(plan):
     regulation = regulation_scope(plan)
     require(type(review.get("display_progress", False)) is bool, "Progress presentation applicability must be boolean")
     components = review.get("model_components", ["baseline"])
-    require(isinstance(components, list) and len(components) == len(set(components))
+    require(isinstance(components, list) and components and len(components) == len(set(components))
             and set(components) <= {"baseline", "adverse", "regulation"}, "Invalid applicable model components")
     independent_goal = review.get("independent_goal", "require_support")
     require(independent_goal in {"test_prediction", "require_support"}, "Unknown independent evaluation objective")
@@ -261,7 +267,7 @@ def capture_review(project, plan_path="docs/task_plan.json", skill=None):
     original_plan_digest = fingerprint(plan_file)
     plan = read(plan_file)
     require(plan.get("review_contract") in SUPPORTED_CONTRACTS, "Declare the review contract before capture")
-    review = plan.get("review", {})
+    review = _plan_fields(plan)
     planned_design = review.get("study_design")
     if (plan.get("schema_version") == 2 and plan["review_contract"] == CONTRACT and full_model_task(plan)
             and isinstance(planned_design, dict) and not review.get("previous_analysis_ref")
@@ -382,23 +388,27 @@ def capture_review(project, plan_path="docs/task_plan.json", skill=None):
     target = (root / reference).resolve()
     require(target.is_relative_to(root) and target != root, "Capture outside project")
     require(target.parent.is_dir(), "Create the existing documentation directory first")
-    with target.open("x", encoding="utf-8") as handle:
-        json.dump(baseline, handle, ensure_ascii=False, indent=2, allow_nan=False)
-        handle.write("\n")
-    require(fingerprint(plan_file) == original_plan_digest, "Plan changed during capture; retain the capture and reconcile explicitly")
-    review["baseline_sha256"] = fingerprint(target)
-    # Commit the capture binding only after its immutable original file exists.
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=plan_file.parent,
-                                     prefix=".review-plan-", suffix=".tmp", delete=False) as handle:
-        json.dump(plan, handle, ensure_ascii=False, indent=2, allow_nan=False)
-        handle.write("\n")
-        temporary = Path(handle.name)
+    if target.exists():
+        raise FileExistsError(f"Original review record already exists: {reference}")
+    require(not review.get("baseline_sha256") or "previous_requirements" in baseline or "previous_analysis" in baseline,
+            "Missing bound original record. Restore it before starting another review.")
+    require("#" not in reference, "The original review requires a distinct file, not a section reference")
+    # Fully encode both documents and check the plan before publishing either.
+    saved = json_bytes(baseline)
+    review["baseline_sha256"] = hashlib.sha256(saved).hexdigest()
+    updated = json_bytes(plan)
+    require(fingerprint(plan_file) == original_plan_digest, "Plan changed before capture")
+    publish_bytes(target, saved)
     try:
-        require(fingerprint(plan_file) == original_plan_digest, "Plan changed before capture binding; reconcile explicitly")
-        os.replace(temporary, plan_file)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return {"status": "captured", "baseline_ref": reference, "sha256": review["baseline_sha256"]}
+        publish_bytes(plan_file, updated, replace=True, expected=original_plan_digest)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Saved {reference}. Binding the plan failed, preserve it and reconcile: {error}") from error
+    result = {"status": "captured", "baseline_ref": reference, "sha256": review["baseline_sha256"],
+              "next_check": "--checkpoint start"}
+    if "final_plan" in baseline:
+        result["acceptance_status"] = baseline["final_plan"]["status"]
+        result["pending"] = baseline["final_plan"].get("pending", [])
+    return result
 
 
 def _scope_changes(before, after):
@@ -407,11 +417,11 @@ def _scope_changes(before, after):
         changes.append("independent_goal")
     if before.get("calibration_evidence") and before["calibration_evidence"] != after.get("calibration_evidence"):
         changes.append("calibration_evidence")
-    if before.get("component_calibration") != after.get("component_calibration"):
+    if not same_structure(before.get("component_calibration"), after.get("component_calibration")):
         changes.append("component_calibration")
-    if before.get("simulation_budget") != after.get("simulation_budget"):
+    if not same_structure(before.get("simulation_budget"), after.get("simulation_budget")):
         changes.append("simulation_budget")
-    if before.get("final_model", {}) != after["final_model"]:
+    if not same_structure(before.get("final_model", {}), after["final_model"]):
         changes.append("final_model")
     if "mode" in before and before["mode"] != after["mode"]:
         changes.append("mode")
@@ -419,19 +429,19 @@ def _scope_changes(before, after):
         if before.get(field) and not after.get(field):
             changes.append(field)
     for field in ("objective", "independent_evidence", "delivery_profile", "delivery_parts", "delivery_scope_reason", "delivery_scope_ref", "previous_analysis_ref"):
-        if before.get(field) != after.get(field):
+        if not same_structure(before.get(field), after.get(field)):
             changes.append(field)
     for field in ("requirements", "questions"):
         for identity, value in before[field].items():
-            if after[field].get(identity) != value:
+            if not same_structure(after[field].get(identity), value):
                 changes.append(f"{field}:{identity}")
     for identity, value in before.get("scientific_checks", {}).items():
-        if after.get("scientific_checks", {}).get(identity) != value:
+        if not same_structure(after.get("scientific_checks", {}).get(identity), value):
             changes.append("scientific_checks:" + identity)
     for axis in set(before["required_axes"]) - set(after["required_axes"]):
         changes.append(f"required_axes:{axis}")
     old_regulation = before.get("regulation") or {}
-    if old_regulation.get("mode") in {"implementation", "scoped"} and before.get("regulation") != after.get("regulation"):
+    if old_regulation.get("mode") in {"implementation", "scoped"} and not same_structure(before.get("regulation"), after.get("regulation")):
         changes.append("regulation")
     if set(before.get("model_components", ["baseline"])) - set(after.get("model_components", ["baseline"])):
         changes.append("model_components")
@@ -444,16 +454,16 @@ def _retains_definition(old, new, key=""):
     if key == "selectors" and isinstance(old, dict):
         # A new target may be added. Adding a row filter to an existing target
         # changes the observations that answer the original question.
-        return isinstance(new, dict) and all(new.get(target) == rule for target, rule in old.items())
+        return isinstance(new, dict) and all(target in new and same_structure(new[target], rule) for target, rule in old.items())
     if isinstance(old, dict):
         return isinstance(new, dict) and all(k in new and _retains_definition(v, new[k], k) for k, v in old.items())
     if isinstance(old, list) and (key.endswith(("_ids", "_refs")) or key in {"parts", "required_mechanisms", "required_design_dimensions"}):
         return isinstance(new, list) and all(v in new for v in old)
-    return old == new
+    return same_structure(old, new)
 
 
 def _retains_criterion(old, new):
-    if old is None or old == new:
+    if old is None or same_structure(old, new):
         return True
     if not new or new.get("kind") != old["kind"]:
         return False
@@ -468,7 +478,7 @@ def _retains_criterion(old, new):
 
 def _retains_acceptance(old, new, evaluation_data, pairs):
     if not isinstance(old, dict) or not isinstance(new, dict):
-        return old == new
+        return same_structure(old, new)
     if not _retains_definition({k: v for k, v in old.items() if k != "comparisons"}, new):
         return False
     for binding in old.get("comparisons", []):
@@ -669,7 +679,7 @@ def _check_scope(root, plan, baseline, report, skill):
     for ref, targets in baseline.get("criteria", {}).items():
         current = {t["id"]: t for t in _target_content(root, ref)} if ref in current_criteria else {}
         original = {t["id"]: t for t in targets}
-        if any(current.get(identity) != target for identity, target in original.items()):
+        if any(not same_structure(current.get(identity), target) for identity, target in original.items()):
             actual.append("criteria:" + ref)
         additions.extend(ref + ":" + identity for identity in current.keys() - original.keys())
     added = current_criteria - set(baseline.get("criteria", {}))
@@ -710,14 +720,10 @@ def _check_scope(root, plan, baseline, report, skill):
 
 
 def _observation_overlap(root, left, right):
-    """Compare the origin and declared observational units, independently of the run seed."""
-    shared = left.get("id") == right.get("id") or (
-        left.get("source_id") and left["source_id"] == right.get("source_id"))
-    if left.get("source_ref") and right.get("source_ref"):
-        shared = shared or (root / left["source_ref"].split("#")[0]).resolve() == (
-            root / right["source_ref"].split("#")[0]).resolve()
-    a, b = set(left.get("observation_ids", [])), set(right.get("observation_ids", []))
-    return bool(shared and (not a or not b or a & b))
+    # Two constructed test tables can share constant numeric values. Authentic
+    # held-out data also need a check for copied or renamed observation files.
+    empirical = "biological" in (left.get("kind"), right.get("kind"))
+    return observations_overlap(root, left, right, compare_content=empirical)
 
 
 def _selection_sources(root, review, baseline, completion, datasets, *, include_previous=True):
@@ -766,11 +772,11 @@ def _dataset_map(root, review, baseline, analysis):
     for ref, digest in baseline.get("dataset_files", {}).items():
         require(fingerprint(local(root, ref)) == digest, "Captured reference data changed; preserve the original data and register a new version")
     simulated = set()
-    if any(d.get("kind") == "biological" and d.get("role") == "evaluation" and d.get("available") for d in datasets.values()):
+    if any(d.get("kind") == "biological" and d.get("available") for d in datasets.values()):
         simulated.update(local(root, d["path"]) for d in analysis.get("datasets", [])
-                         if d.get("origin") == "model" and d.get("path"))
+                         if d.get("origin", "model") == "model" and d.get("path"))
         refs = {x["record"] for x in analysis.get("runs", [])}
-        refs.update(completion["axes"]["execution"].get("run_refs", []))
+        refs.update(completion.get("axes", {}).get("execution", {}).get("run_refs", []))
         refs.update(x["run_ref"] for x in completion.get("comparisons", []))
         for ref in refs:
             record = verify_run(root, ref, require_completed=False)
@@ -783,13 +789,13 @@ def _dataset_map(root, review, baseline, analysis):
                 and type(item.get("used_for_selection")) is bool, "Declare dataset availability, comparability and selection use")
         text(item.get("conditions"), "dataset conditions")
         if "observation_ids" in item:
-            ids = item["observation_ids"]
-            require(isinstance(ids, list) and all(isinstance(s, str) and s.strip() for s in ids)
-                    and len(ids) == len(set(ids)), "Declare distinct observation IDs")
+            require(observation_ids(item) == set(item["observation_ids"]), "Declare distinct observation IDs without surrounding spaces")
         if item["available"]:
             paths = _reference_files(root, item)
-            if item["kind"] == "biological" and item["role"] == "evaluation":
-                require(not paths.intersection(simulated), "Simulation repeats cannot supply independent biological observations")
+            if item["kind"] == "biological":
+                from claim_sources import same_content
+                require(not any(same_content(path, output) for path in paths for output in simulated),
+                        "Simulation repeats cannot supply independent biological observations")
         else:
             text(item.get("unavailable_reason"), "unavailable data reason")
         if item["role"] == "evaluation":
@@ -803,10 +809,11 @@ def _dataset_map(root, review, baseline, analysis):
 
 
 def _compare(root, item, datasets, plan, baseline, selection_sources, model_files=()):
+    require(type(item.get("historical", False)) is bool, "Declare historical status as a boolean")
     axis, role = item.get("axis"), item.get("data_role")
     require((axis, role) in {("calibration", "calibration"), ("independent_evaluation", "evaluation"), ("reference", "reference")}, "Comparison axis and data role disagree")
     ids = item.get("dataset_ids")
-    require(isinstance(ids, list) and ids and set(ids) <= set(datasets), "Comparison has missing datasets")
+    require(isinstance(ids, list) and ids and len(ids) == len(set(ids)) and set(ids) <= set(datasets), "Comparison has missing datasets or duplicate references")
     selected = [datasets[x] for x in ids]
     independence_context = list(datasets.values())
     if item.get("historical") is True:
@@ -831,7 +838,7 @@ def _compare(root, item, datasets, plan, baseline, selection_sources, model_file
         require(not any(x["used_for_selection"] for x in selected), "Evaluation data were used for selection")
         required_kind = plan["review"].get("independent_evidence", "biological")
         require(required_kind in {"biological", "synthetic", "either"}, "Unknown independent evidence requirement")
-        require(required_kind == "either" or all(x["kind"] == required_kind for x in selected), "Independent evidence does not match required biological/synthetic scope")
+        require(all(x["kind"] in {"biological", "synthetic"} and required_kind in {"either", x["kind"]} for x in selected), "Independent evidence does not match required biological/synthetic scope")
         for ev in selected:
             if not item.get("historical"):
                 require(not any(_observation_overlap(root, ev, source) for source in selection_sources),
@@ -890,7 +897,8 @@ def _compare(root, item, datasets, plan, baseline, selection_sources, model_file
     computed = calibration.score_targets(targets, measurements, candidate_id=item.get("candidate_id"),
                                          config=config, data_role=role, run_status=run["status"],
                                          project_root=root, run_ref=item["run_ref"], targets_ref=item["targets_ref"], dataset_ids=ids)
-    require(read(local(root, item.get("score_ref"))) == computed, "Stored comparison differs from recomputed per-target results")
+    require(same_structure(read(local(root, item.get("score_ref"))), computed),
+            "Stored comparison differs from recomputed per-target results")
     if empirical:
         registered = calibration.registered_empirical_datasets(selected, baseline.get("datasets", []))
         computed = calibration.apply_empirical_sources(root, targets, registered, computed,
@@ -1180,78 +1188,6 @@ def _axis(root, axis, value, comparisons, plan, analysis, *, adopted=None):
                 require(answer["state"] in {"answered", "inconclusive"}, "Scientific answer declared complete while a required question remains unresolved")
 
 
-def _csv_statistic(root, claim, allowed):
-    path = local(root, claim.get("csv_ref"))
-    require(allowed is None or path in allowed, "Quantitative claim CSV is not bound to a completed run or declared reference data")
-    where = claim.get("where", {})
-    require(isinstance(where, dict), "Invalid claim row selector")
-    operation = claim.get("operation", "mean")
-    if operation in {"paired_mean", "paired_ci95_low", "paired_ci95_high"}:
-        from paired_readout import contrast
-        result = contrast(path, claim["unit_id"], claim["arm"], claim["column"], claim["left"], claim["right"],
-                          unit=claim["unit"], expected_ids=claim.get("expected_ids"), where=where)
-        if operation == "paired_mean":
-            return result["mean"]
-        require(result["ci95"] is not None, "A paired confidence interval requires at least two independent units")
-        return result["ci95"][0 if operation == "paired_ci95_low" else 1]
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        if operation == "recovery_fraction":
-            try:
-                return recovery_from_rows(csv.DictReader(handle, strict=True), claim, where)
-            except csv.Error as error:
-                raise ValueError(f"恢复比例原表的 CSV 格式无效：{error}") from error
-        rows = list(csv.DictReader(handle))
-    selected = [r for r in rows if all(r.get(k) == str(v) for k, v in where.items())]
-    require(selected, "Claim selector matches no data")
-    if operation == "count":
-        actual = len(selected)
-    else:
-        values = [float(r[claim["column"]]) for r in selected]
-        require(all(math.isfinite(v) for v in values), "Claim data are not finite")
-        if operation == "mean": actual = statistics.mean(values)
-        elif operation == "sum": actual = sum(values)
-        elif operation == "median": actual = statistics.median(values)
-        elif operation == "zero_fraction": actual = sum(v == 0 for v in values) / len(values)
-        elif operation == "pearson":
-            other = [float(r[claim["other_column"]]) for r in selected]
-            require(len(values) >= 2 and all(math.isfinite(v) for v in other) and min(other) < max(other)
-                    and min(values) < max(values), "Correlation needs paired, finite, varying observations")
-            actual = statistics.correlation(values, other)
-        elif operation == "first":
-            require(len(values) == 1, "First-value claim needs a unique row")
-            actual = values[0]
-        else: raise ValueError("Unsupported claim operation")
-    return actual
-
-
-def _claim(root, claim, allowed=None, raw_paths=None):
-    actual = _csv_statistic(root, claim, allowed)
-    raw = claim.get("raw_calculation")
-    if raw is not None:
-        require(isinstance(raw, dict), "Invalid raw calculation")
-        permitted = raw_paths if raw_paths is not None else allowed
-        if raw.get("operation") == "difference":
-            derived = _csv_statistic(root, raw["left"], permitted) - _csv_statistic(root, raw["right"], permitted)
-        else:
-            derived = _csv_statistic(root, raw, permitted)
-            if raw.get("operation") in {"paired_mean", "paired_ci95_low", "paired_ci95_high"}:
-                require((claim.get("unit") or "1") == raw["unit"], "Paired result and underlying readout units differ")
-        require(math.isclose(derived, actual, rel_tol=0, abs_tol=1e-9),
-                "Reported statistic disagrees with recomputation from its underlying observations")
-    elif raw_paths is not None:
-        require(local(root, claim.get("csv_ref")) in raw_paths,
-                "A derived result table needs a raw calculation for its reported quantitative claim")
-    terms = [raw["left"], raw["right"]] if raw and raw.get("operation") == "difference" else [raw or {}]
-    if any(term.get("operation") == "recovery_fraction" for term in [claim, *terms]):
-        require(not claim.get("unit") or claim["unit"] in FRACTION_UNITS, "恢复比例的结果单位应为无量纲")
-    require(calibration.finite(claim.get("value")) and math.isclose(actual, claim["value"], rel_tol=0, abs_tol=1e-9), "Quantitative claim disagrees with actual CSV data")
-    rendered = format(actual, claim.get("format", ".6g"))
-    if claim.get("unit"):
-        rendered += " " + claim["unit"]
-    require(claim.get("text") == rendered, "Claim display does not match its recomputed value/format/unit")
-    return rendered
-
-
 def compose_response(delivery, plan):
     """One scientific block, then the explicitly deferred question answers."""
     body = "\n\n".join(text(p.get("response_excerpt"), "complete response section").strip()
@@ -1281,14 +1217,14 @@ def _scientific_review(root, plan, analysis, checkpoint):
         if item.get("available"):
             try:
                 allowed.update(_reference_files(root, item))
-            except (OSError, ValueError, TypeError, KeyError) as error:
+            except RECORD_ERRORS as error:
                 result["issues"].append(f"Dataset {item.get('id')}: {error}")
     for ref in refs:
         try:
             record = verify_run(root, ref, require_completed=False)
             if record["status"] == "completed":
                 allowed.update(local(root, p) for p in record.get("output_sha256", {}))
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except RECORD_ERRORS as error:
             result["issues"].append(f"Run {ref}: {error}")
     verified = {p.relative_to(root).as_posix() for p in allowed}
     missing = set(result["data_refs"]) - verified
@@ -1338,7 +1274,7 @@ def _current_model_check(root, plan, plan_ref, report, checkpoint, analysis=None
             science = check_scientific_review(root, plan, analysis, checkpoint=checkpoint, parameter_review=current, capture=capture)
             if not science["findings"] and science["issues"]:
                 science["findings"] = unavailable_findings(plan, "; ".join(science["issues"]))
-        except (OSError, KeyError, TypeError, ValueError) as error:
+        except RECORD_ERRORS as error:
             reason = "Cannot attribute these comparisons: " + str(error)
             science = dict(status="incomplete", issues=[reason], findings=unavailable_findings(plan, reason), data_refs=[])
         science["partial"] = True
@@ -1402,7 +1338,9 @@ def _delivery(root, delivery, plan, analysis, axes):
                for ref in [d.get("source_ref"), *d.get("files", [])] if local(root, ref).suffix.lower() == ".csv")
     needs_raw = plan.get("review_contract") == CONTRACT and (plan["review"].get("require_reproduction") or
                 plan.get("mode") in {"build", "modify"} or bool({"modules", "coverage"} & plan.get("files", {}).keys()))
-    rendered = {key: _claim(root, value, allowed, raw if needs_raw or "raw_calculation" in value else None)
+    declared_units = column_units(root, [*analysis.get("datasets", []), *plan["review"].get("datasets", [])])
+    rendered = {key: _claim(root, value, allowed, raw if needs_raw or "raw_calculation" in value else None,
+                            declared_units=declared_units)
                 for key, value in claims.items()}
     questions = {q["id"] for q in plan["review"]["questions"] if q["required"]}
     figures = unique(analysis.get("figures", []), "id", "figures")
@@ -1413,7 +1351,8 @@ def _delivery(root, delivery, plan, analysis, axes):
         for ref in part.get("evidence_refs", []): local(root, ref)
         for i, (key, document) in enumerate((("report_excerpt", report_text), ("response_excerpt", response))):
             excerpt = text(part.get(key), "delivery content excerpt")
-            require(not all(not line.strip() or line.lstrip().startswith("#") for line in excerpt.splitlines()), "A heading alone is not delivery content")
+            require(any(line.strip() and not line.lstrip().startswith("#") for line in visible_text(excerpt).splitlines()),
+                    "A heading alone is not delivery content")
             position = document.find(excerpt, positions[i])
             require(position >= 0, "Delivery content is missing or out of order in report/final response")
             positions[i] = position + len(excerpt)
@@ -1448,10 +1387,11 @@ def _delivery(root, delivery, plan, analysis, axes):
             require(isinstance(equations, list) and equations, "No actual equation and code mapping")
             for equation in equations:
                 formula = text(equation.get("formula"), "equation")
-                require(formula in part["report_excerpt"] and formula in part["response_excerpt"], "Main formula absent from its formula section")
+                require(all(formula in visible_text(part[k]) for k in ("report_excerpt", "response_excerpt")),
+                        "Main formula absent from its formula section")
                 if full:
                     methods = local(root, equation.get("methods_ref"))
-                    require(methods != report_path and formula in methods.read_text(encoding="utf-8"),
+                    require(methods != report_path and formula in visible_text(methods.read_text(encoding="utf-8")),
                             "Main formula absent from the construction-method document")
                 code = local(root, equation.get("code_ref"))
                 require(fingerprint(code) == equation.get("code_sha256"), "Equation mapping uses stale code")
@@ -1790,9 +1730,14 @@ def _decision(root, completion, required_pending, datasets, plan, baseline, comp
     run_refs.update(budget.get("run_refs", []))
     records = {ref: verify_run(root, ref, require_completed=False) for ref in run_refs}
     known_simulations = {r["run_id"]: r for r in records.values() if r["stage"] == "simulation"}
-    counts_calls = budget.get("unit", "simulator calls") == "simulator calls"
+    counts_calls = is_call_unit(budget.get("unit", "simulator calls"))
     if counts_calls:
         require(budget["consumed"] >= len(known_simulations), "Cumulative budget omits recorded simulation calls")
+        if plan and baseline and plan.get("review_contract") == CONTRACT and "round_consumed" in budget:
+            recorded = round_records(root, plan["review"]["baseline_sha256"])
+            started = {key for key, (_, run) in recorded.items() if run.get("stage") == "simulation"}
+            require(budget["round_consumed"] >= len(started),
+                    "Current budget omits recorded simulation calls, including partial or failed attempts")
     decision = completion.get("decision")
     require(isinstance(decision, dict) and decision.get("action") in {"continue", "stop", "complete"}, "Missing continuation/adoption decision")
     text(decision.get("reason"), "decision reason")
@@ -2010,7 +1955,7 @@ def _remaining_work(root, plan, analysis, followup, comparisons, *, stop_verifie
     if not isinstance(budget, dict):
         budget = {}
     limit, consumed = budget.get("limit"), budget.get("consumed")
-    calls_spent = (budget.get("unit") == "simulator calls" and type(limit) is int
+    calls_spent = (is_call_unit(budget.get("unit")) and type(limit) is int
                    and type(consumed) is int and consumed >= limit)
     batch = decision.get("next_batch", [])
     if not isinstance(batch, list):
@@ -2065,6 +2010,17 @@ def _reconcile_measurements(plan, report):
                 sampled = outcomes.get(identity + "/" + target) in {"passed", "unmet", "negative_prediction"}
                 rows[target] = rows.get(target, True) and sampled
     report["verified_measurements"] = verified
+    empirical = report["checks"].get("empirical_calibration", {})
+    if empirical.get("rows") and evidence.get("run_ref"):
+        for row in empirical["rows"]:
+            if (row["status"] in {"passed", "unmet"} and
+                    not verified.get(row["comparison_id"], {}).get(row["target_id"])):
+                row.update(declared_status=row["status"], status="not_evaluated",
+                           reason="measurement_not_verified", distance_to_criterion=None)
+        states = {row["status"] for row in empirical["rows"]}
+        empirical.update(all_measured="not_evaluated" not in states,
+                         status="not_satisfied" if "unmet" in states else
+                                "satisfied" if states == {"passed"} else "not_evaluated")
     invalid = set()
     for axis, role, states in (("independent_evaluation", "evaluation", {"supported", "not_supported"}),
                                ("calibration", "calibration", {"satisfied"})):
@@ -2113,6 +2069,25 @@ def _requirements(root, plan, analysis, completion):
     return unmet
 
 
+def _existing_runs(root):
+    """Inspect standalone run records without inventing an earlier review contract."""
+    if not (root / "docs/model_spec.md").is_file() or not (root / "results").is_dir():
+        return None
+    require(not (root / "docs/viewer/viewer.json").exists(),
+            "The current viewer refers to a missing project plan. Restore that plan before resuming.")
+    counts = {"completed": 0, "partial": 0, "failed": 0}
+    for path in (root / "results").rglob("run.json"):
+        ref = path.relative_to(root).as_posix()
+        record = read(local(root, ref))
+        require("review_context" not in record, f"Run {ref} has an earlier review. Restore the missing plan.")
+        if "record_schema" not in record:
+            counts["unverified"] = counts.get("unverified", 0) + 1
+            continue
+        verified = verify_run(root, ref, require_completed=False)
+        counts[verified["status"]] += 1
+    return counts if any(counts.values()) else None
+
+
 def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery", skill=None, *,
                  historical=False, response_file=None, sent_response_file=None, _structure=None):
     root = Path(project).resolve()
@@ -2124,6 +2099,15 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
     try:
         require(checkpoint in READING, "Unknown review checkpoint")
         require(not historical or not (response_file or sent_response_file), "Historical review cannot prepare or certify the current response")
+        if (checkpoint == "resume" and not historical and not (response_file or sent_response_file)
+                and Path(plan_path).as_posix() == "docs/task_plan.json" and not (root / plan_path).exists()):
+            existing = _existing_runs(root)
+            if existing:
+                report["checks"]["existing_runs"] = existing
+                report.update(status="legacy_not_reviewed", work_state="legacy_not_reviewed",
+                              next_action="根据原委托、实际配置、累计预算和项目自带的恢复说明逐项核对，确认保存状态可用后再续接。")
+                report["warnings"].append("未找到当前任务计划。仅核对现有运行记录，不能据此认定已完成设计、独立检验或交付。")
+                return report
         plan_file = resolve_current_plan(root, plan_path, historical=historical)
         plan_ref = plan_file.relative_to(root).as_posix()
         plan = read(plan_file)
@@ -2141,16 +2125,16 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             report["read_next"].append("references/interview.md")
             return report
         if design["status"] == "previous_protocol":
-            report["warnings"].append("此计划按原约定检查，尚未按新版核对提问覆盖、科学选模和中文四图。")
+            report["warnings"].append("此计划沿用原约定，未按新版核对研究设计、选模依据和结果图的完整性。")
             if not plan.get("review", {}).get("calibration_evidence"):
                 report["warnings"].append("旧计划尚未逐项核对实测校准出处，既有通过状态仅适用于原约定。")
         if plan.get("review_contract") is None:
             report.update(status="legacy_not_reviewed", work_state="legacy_not_reviewed")
-            report["warnings"].append("No review contract; do not reconstruct or claim a historical review automatically.")
+            report["warnings"].append("没有登记复核规则。按现有资料逐项核对，保留未记录的历史环节。")
             return report
         require(plan.get("review_contract") in SUPPORTED_CONTRACTS, "Unsupported review contract")
         if plan["review_contract"] == LEGACY_CONTRACT:
-            report["warnings"].append("Historical /1 review: current methods, per-question scientific dispositions and the sendable response file have not received /2 checks. Do not claim the new safeguards were applied.")
+            report["warnings"].append("沿用第 1 版检查，本次未按第 2 版核对当前方法、逐题判断和待发送正文。")
         current = _current_model_check(root, plan, plan_ref, report, checkpoint)
         reuse = check_reuse(root, plan)
         report["checks"]["reuse"] = reuse
@@ -2159,15 +2143,25 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         if reuse["status"] == "failed":
             raise ValueError("Reuse review failed: " + "; ".join(reuse["issues"]))
         if reuse["status"] == "legacy_not_reviewed":
-            report["warnings"].append("Stage-specific open-source reuse has not been reviewed in this plan.")
+            report["warnings"].append("该计划未逐阶段核对开源方法的复用情况。")
             planning = checkpoint in {"start", "resume"} and not (root / plan.get("files", {}).get("analysis", "analysis/output/analysis.json")).is_file()
             require(plan["review_contract"] != CONTRACT or plan["review"].get("delivery_profile") == "scoped" or planning,
                     "Current model review must retain the stage-specific reuse decision; missing records are not a legacy exemption")
-        capture = local(root, plan["review"]["baseline_ref"])
+        review = plan["review"]
+        if checkpoint in {"start", "resume"} and not historical and not review.get("baseline_sha256"):
+            target = (root / text(review.get("baseline_ref"), "baseline_ref")).resolve()
+            require(target.is_relative_to(root), "Capture outside project")
+            analysis_path = (root / text(plan["files"].get("analysis"), "analysis path")).resolve()
+            require(analysis_path.is_relative_to(root), "Analysis outside project")
+            if not target.exists() and not analysis_path.exists() and not any((root / "results").rglob("run.json")):
+                report.update(status="incomplete", work_state="continue_required", unmet_requirements=["original_requirements"],
+                              next_action="核对当前设计和必要判据。具备条件后用 --capture 保存原要求，再用 --checkpoint start 复核。")
+                return report
+        capture = local(root, review["baseline_ref"])
         require(fingerprint(capture) == plan["review"].get("baseline_sha256"), "Captured original requirements changed or are not bound to this plan")
         baseline = read(capture)
         if full and ("research_delivery" in baseline or "research_delivery" in plan["review"]):
-            require("research_delivery" in baseline and plan["review"].get("research_delivery") == baseline["research_delivery"],
+            require("research_delivery" in baseline and same_structure(plan["review"].get("research_delivery"), baseline["research_delivery"]),
                     "The registered intervention results or research delivery contract changed; start a new research round")
         _check_scope(root, plan, baseline, report, skill)
         full_current = full and plan["review_contract"] == CONTRACT
@@ -2204,7 +2198,9 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             if full_current and baseline.get("previous_analysis"):
                 from round_followup import check_round_followup
                 previous = read(local(root, baseline["previous_analysis"]["ref"]))
-                decision = previous.get("completion_review", {}).get("decision", {})
+                prior_decision = previous.get("completion_review", {}).get("decision", {})
+                require(isinstance(prior_decision, dict), "Invalid previous completion decision")
+                decision = prior_decision
                 report["next_action"] = decision.get("next_action")
                 empty = {"runs": [], "completion_review": {}}
                 followup = check_round_followup(root, plan, empty, baseline, {})
@@ -2217,7 +2213,7 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
                 if followup["issues"]:
                     report.update(status="failed", consistent=False)
                 report["work_state"] = "resume_required"
-            report["warnings"].append("Analysis has not been produced; execution and scientific completion remain unassessed.")
+            report["warnings"].append("尚无分析结果，实际运行和科学问题的完成情况待核对。")
             report["unmet_axes"] = list(plan["review"]["required_axes"])
             return report
         analysis = read(local(root, plan["files"]["analysis"]))
@@ -2230,13 +2226,18 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         require(isinstance(completion.get("decision"), dict), "Missing current continuation or completion decision")
         decision = completion["decision"]
         axes = completion.get("axes")
-        require(isinstance(axes, dict) and set(axes) == set(AXES), "Report all five completion axes separately")
+        require(isinstance(axes, dict) and set(axes) == set(AXES) and all(isinstance(v, dict) for v in axes.values()),
+                "Report all five completion axes separately")
         report["axes"] = {name: dict(value) for name, value in axes.items()}
         delivering = axes["delivery"].get("status") == "complete" or decision.get("action") == "complete"
+        datasets, selection_sources = _dataset_map(root, plan["review"], baseline, analysis)
+        if full_current:
+            from round_followup import prior_selection_sources, check_round_followup
+            selection_sources.extend(prior_selection_sources(root, plan, baseline, analysis))
         if full and checkpoint == "delivery":
             if "research_delivery" in plan["review"] and delivering:
                 from research_delivery import check as check_research_delivery
-                quality = check_research_delivery(root, plan, analysis)
+                quality = check_research_delivery(root, plan, analysis, selection_sources=selection_sources)
                 report["checks"]["research_delivery"] = quality
                 report["issues"].extend(quality["issues"])
             elif "research_delivery" in plan["review"]:
@@ -2252,17 +2253,13 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         report["checks"]["regulation"] = regulation
         if regulation["status"] == "failed":
             report["issues"].extend("regulation: " + issue for issue in regulation["issues"])
-        datasets, selection_sources = _dataset_map(root, plan["review"], baseline, analysis)
-        if full_current:
-            from round_followup import prior_selection_sources, check_round_followup
-            selection_sources.extend(prior_selection_sources(root, plan, baseline, analysis))
         model_files = (calibration.diagnostic_paths(root, analysis.get("datasets", []))
                        if calibration.requires_empirical(plan) else ())
         comparisons = {}
         for name, item in unique(completion.get("comparisons", []), "id", "comparisons").items():
             try:
                 comparisons[name] = _compare(root, item, datasets, plan, baseline, selection_sources, model_files)
-            except (OSError, ValueError, TypeError, KeyError) as error:
+            except RECORD_ERRORS as error:
                 report["issues"].append(f"comparison {name}: {error}")
         report["checks"]["comparisons"] = comparisons
         adopted = _adopted_comparisons(root, plan, comparisons, completion)
@@ -2272,7 +2269,7 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             from mismatch import diagnose
             try:
                 report["checks"]["mismatch_diagnosis"] = diagnose(root, plan, baseline, completion, comparisons, empirical)
-            except (OSError, TypeError, KeyError, IndexError, ValueError) as error:
+            except RECORD_ERRORS as error:
                 report["checks"]["mismatch_diagnosis"] = {"status": "unassessed", "contrast_issue": str(error)}
                 report["issues"].append("失配对照无法按登记比较：" + str(error))
         components = _component_results(root, plan, comparisons, adopted=adopted)
@@ -2291,16 +2288,16 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
                         verified_negative = not questions.intersection(science.get("unresolved_question_ids", [])) and not any(
                             f["id"] in required and f.get("kind") == "comparison_design" and f.get("matches") is False
                             for f in science.get("findings", []))
-            except (OSError, ValueError, TypeError, KeyError) as error:
+            except RECORD_ERRORS as error:
                 report["issues"].append(f"{name}: {error}")
                 if name in {"calibration", "independent_evaluation"}:
                     report["axes"][name].update(declared_status=axes[name].get("status"), status="not_evaluated")
         for label, action in (("iterations", lambda: _iterations(root, completion, comparisons, plan, adopted=adopted)),):
             try: action()
-            except (OSError, ValueError, TypeError, KeyError) as error: report["issues"].append(f"{label}: {error}")
+            except RECORD_ERRORS as error: report["issues"].append(f"{label}: {error}")
         if axes["delivery"].get("status") == "complete":
             try: report["checks"]["delivery"] = _delivery(root, completion.get("delivery"), plan, analysis, axes)
-            except (OSError, ValueError, TypeError, KeyError) as error: report["issues"].append(f"delivery: {error}")
+            except RECORD_ERRORS as error: report["issues"].append(f"delivery: {error}")
         additional_pending = list(plan_gaps)
         grid = None
         saved_space = baseline.get("parameter_space", {})
@@ -2364,7 +2361,7 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
         report["unmet_axes"] = pending
         try:
             report["unmet_requirements"] = _requirements(root, plan, analysis, completion)
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except RECORD_ERRORS as error:
             report["issues"].append(f"requirements: {error}")
             report["unmet_requirements"] = [x["id"] for x in plan["requirements"]]
         report["unmet_requirements"].extend(additional_pending)
@@ -2386,7 +2383,7 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
             _decision(root, completion, pending, datasets, plan, baseline, components, comparisons,
                       analysis.get("runs", []), verified_negative, science, report["checks"].get("final_evidence"),
                       report["checks"].get("empirical_calibration"), report["checks"].get("followup"), adopted=adopted)
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except RECORD_ERRORS as error:
             report["issues"].append(f"decision: {error}")
             if decision.get("action") == "stop":
                 report["checks"]["stop_decision"] = {"status": "failed", "issues": [str(error)]}
@@ -2434,11 +2431,14 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
                     if not applicable_rows or not all(r.get("checked") for r in applicable_rows):
                         report["issues"].append("delivery: Applicable model component is not verified: " + component)
             if not part or table not in part.get("report_excerpt", "") or table not in part.get("response_excerpt", ""):
-                report["issues"].append("delivery: Current step and verification table is missing from report/final response")
+                if not report["ready_to_deliver"] and "remaining_work" in pending:
+                    report["warnings"].append("尚有待完成的比较。阶段结果使用本次核对表，最终答复需在完成比较后重建。")
+                else:
+                    report["issues"].append("delivery: Current step and verification table is missing from report/final response")
             if report["issues"]:
                 report.update(status="failed", consistent=False, goal_complete=False, ready_to_deliver=False)
                 report["progress"] = render_progress(root, plan, analysis, report)
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except RECORD_ERRORS as error:
         report["issues"].append(str(error))
     work = report["checks"].get("remaining_work", {})
     active_work = bool(work.get("pending") or work.get("unclassified"))
@@ -2457,11 +2457,11 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
                     report["checks"]["response_file" if role == "prepared" else "supplied_sent_response"] = verify_response_file(
                         root, str(reference), analysis["completion_review"]["delivery"], plan, analysis, source_kind=role)
             report["ready_to_send"] = bool(response_file)
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except RECORD_ERRORS as error:
             report["issues"].append("response: " + str(error))
             report.update(status="failed", consistent=False, goal_complete=False, ready_to_deliver=False, ready_to_send=False)
     elif report.get("ready_to_deliver") and plan.get("review_contract") == CONTRACT and checkpoint == "delivery":
-        report["warnings"].append("Report artifacts checked; the file to be sent has not been checked. Use --response-file immediately before sending its unchanged contents.")
+        report["warnings"].append("已检查报告。本次未核对待发送正文，发送前请用 --response-file 复核对应文件。")
     if report["issues"]:
         report.update(status="failed", consistent=False, goal_complete=False, ready_to_deliver=False, ready_to_send=False)
     report["final_model_ready"] = bool(report.get("full_model_task") and checkpoint == "delivery" and not historical
@@ -2492,6 +2492,7 @@ def _check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery
     return report
 
 
+@consistent_review
 def check_review(project, plan_path="docs/task_plan.json", checkpoint="delivery", skill=None, *,
                  historical=False, response_file=None, sent_response_file=None, _structure=None):
     from mismatch import empirical_agreement
@@ -2554,6 +2555,8 @@ def stage_report_text(root, plan, report):
                 detail += f"，距标准 {row['distance_to_criterion']:.5g} {row['unit']}"
             if row.get("reason") == "empirical_calibration_source_missing":
                 detail += "，缺少该指标的可比实测出处"
+            if row.get("reason") == "measurement_not_verified":
+                detail += "，实测响应或取数尚未核实"
             if row.get("reason") == "feature_absent":
                 detail += "，未出现待测响应"
             if row.get("comparison_id") and adopted and not verified.get(row["comparison_id"], {}).get(row["target_id"]):
@@ -2611,6 +2614,54 @@ def stage_report_text(root, plan, report):
     return "\n".join(lines) + "\n"
 
 
+def _check_outputs(args):
+    """Validate requested operations and destinations before any file is created."""
+    root = args.project.resolve()
+    final = args.response_output or args.response_file or args.sent_response_file
+    stage = args.stage_report_output or args.stage_report_file
+    require(not stage or not (args.capture or args.historical or final),
+            "Select either an interim report or the final-model response")
+    require(not args.historical or not (args.capture or final), "Historical mode only reviews preserved records")
+    require(not final or not args.capture and args.checkpoint == "delivery", "Response review requires a separate delivery check")
+    require(not args.response_output or not (args.response_file or args.sent_response_file),
+            "Select response export or verification of existing messages")
+    destinations = set()
+    if args.capture:
+        plan = read(resolve_current_plan(root, args.plan))
+        destinations.add((root / text(plan["review"].get("baseline_ref"), "baseline_ref")).resolve())
+    for value in (args.output, args.response_output, args.stage_report_output):
+        if not value:
+            continue
+        path = (root / value).resolve()
+        require(path.is_relative_to(root) and path != root and path.parent.is_dir() and "#" not in str(value),
+                f"Choose a file within an existing project directory: {value}")
+        require(not path.exists() and path not in destinations, f"Choose a distinct new output file: {value}")
+        destinations.add(path)
+    return stage
+
+
+def _export_response(args):
+    root = args.project.resolve()
+    plan = read(resolve_current_plan(root, args.plan))
+    analysis = read(local(root, plan["files"]["analysis"]))
+    path = (root / args.response_output).resolve()
+    require(path.is_relative_to(root), "Response output outside project")
+    body = analysis["completion_review"]["delivery"]["response_text"]
+    payload = (body.rstrip("\r\n") + "\n").encode("utf-8")
+    publish_bytes(path, payload)
+    verified = False
+    try:
+        report = check_review(root, args.plan, args.checkpoint, args.skill,
+                              response_file=path.relative_to(root).as_posix())
+        verified = bool(report.get("ready_to_send") and report.get("status") == "passed")
+        report["final_response_written"] = verified
+        return report
+    finally:
+        # Preserve any concurrent user edits. Remove only this exact, unchecked export.
+        if not verified and path.is_file() and path.read_bytes() == payload:
+            path.unlink()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"): stream.reconfigure(encoding="utf-8")
@@ -2630,11 +2681,7 @@ def main(argv=None):
     parser.add_argument("--historical", action="store_true", help="Read-only review of an explicitly selected historical plan; cannot export current delivery")
     args = parser.parse_args(argv)
     try:
-        staging = args.stage_report_output or args.stage_report_file
-        require(not staging or not (args.capture or args.historical or args.response_output or args.response_file or args.sent_response_file),
-                "Select either an interim report or the final-model response")
-        require(not args.historical or not (args.capture or args.response_output or args.response_file or args.sent_response_file),
-                "Historical mode only reviews preserved records")
+        staging = _check_outputs(args)
         result = capture_review(args.project, args.plan, args.skill) if args.capture else check_review(
             args.project, args.plan, args.checkpoint, args.skill, historical=args.historical,
             response_file=args.response_file, sent_response_file=args.sent_response_file)
@@ -2646,14 +2693,7 @@ def main(argv=None):
             require(not args.capture and args.checkpoint == "delivery" and result.get("ready_to_deliver")
                     and (not result.get("full_model_task") or result.get("final_model_ready")),
                     "Cannot export a final response before delivery review passes")
-            plan = json_value(args.project, args.plan)
-            analysis = json_value(args.project, plan["files"]["analysis"])
-            path = (args.project / args.response_output).resolve()
-            require(path.is_relative_to(args.project.resolve()), "Response output outside project")
-            with path.open("x", encoding="utf-8") as handle:
-                handle.write(analysis["completion_review"]["delivery"]["response_text"].strip() + "\n")
-            result = check_review(args.project, args.plan, args.checkpoint, args.skill,
-                                  response_file=path.relative_to(args.project.resolve()).as_posix())
+            result = _export_response(args)
         if staging:
             root = args.project.resolve()
             plan = read(resolve_current_plan(root, args.plan))
@@ -2661,18 +2701,15 @@ def main(argv=None):
             path = (root / staging).resolve()
             require(path.is_relative_to(root) and path.suffix.lower() == ".md", "Stage report must be a project-local Markdown file")
             if args.stage_report_output:
-                with path.open("x", encoding="utf-8") as handle:
-                    handle.write(body)
+                publish_bytes(path, body.encode("utf-8"))
             require(local(root, path.as_posix()).read_text(encoding="utf-8-sig") == body,
                     "Stage report differs from the current incomplete task and verified results")
             result.update(stage_report_ready_to_send=True, ready_to_send=True, ready_to_send_final_model=False)
         if args.output:
             path = (args.project / args.output).resolve()
             require(path.is_relative_to(args.project.resolve()), "Output outside project")
-            with path.open("x", encoding="utf-8") as handle:
-                json.dump(result, handle, ensure_ascii=False, indent=2, allow_nan=False)
-                handle.write("\n")
-    except (OSError, ValueError, TypeError, KeyError) as error:
+            publish_bytes(path, json_bytes(result))
+    except RECORD_ERRORS as error:
         result = {"status": "failed", "issues": [str(error)], "final_model_ready": False, "matches_real_data": False,
                   "ready_to_send_final_model": False, "stage_report_ready_to_send": False, "ready_to_send": False}
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

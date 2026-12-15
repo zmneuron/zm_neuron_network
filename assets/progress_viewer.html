@@ -28,17 +28,34 @@ dialog{color:var(--ink);background:var(--surface);border:1px solid var(--line);p
 :root[data-motion="reduced"] *,:root[data-motion="reduced"] *::before,:root[data-motion="reduced"] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media print{:root,:root[data-theme]{color-scheme:light;--bg:#fff;--surface:#fff;--ink:#000;--muted:#333;--line:#ccc;--good:#185b34;--bad:#8b201b;--wait:#68430c}body{background:#fff!important;overflow:visible!important}main{max-width:none;padding:0}.toolbar-wrap,dialog,.figure-hint,.download-link{display:none!important}.page-heading{margin-top:0}.group,.fold,.warnings{box-shadow:none;border:1px solid #ccc;overflow:visible}details{height:auto!important;overflow:visible!important}details::details-content{content-visibility:visible;height:auto!important}details>:not(summary){display:block!important;height:auto!important;opacity:1!important;overflow:visible!important}summary{break-after:avoid}summary::after{display:none}.figure{break-inside:avoid}.figure-open{box-shadow:none;transform:none!important;border:0}.figure img{max-height:220mm;max-width:100%}*{animation:none!important;transition:none!important}}
+.page-meta span{overflow-wrap:anywhere}.status.inconclusive,.status.tested_negative{color:var(--wait)}
+.review-notes{color:var(--muted)}.review-notes>summary{color:var(--ink)}.next-action{margin:16px 4px 0;font-size:14px;line-height:1.7;overflow-wrap:anywhere}.next-action strong{display:block;color:var(--muted);font-weight:500;font-size:12px}
+.report-table{margin:14px 0 18px;max-width:100%;overflow:auto;border:1px solid var(--line);border-radius:12px}
+.report-table table{border-collapse:collapse;width:100%;font-size:13px;line-height:1.65;text-align:left;font-variant-numeric:tabular-nums}
+.report-table th,.report-table td{vertical-align:top;min-width:6em;padding:10px 12px;overflow-wrap:anywhere}
+.report-table th{font-weight:600;background:var(--bg)}.report-table td{border-top:1px solid var(--line)}
+.report-table td:first-child{font-weight:500}
+@media screen and (max-width:600px){
+  .report-table table,.report-table tbody,.report-table tr{display:block}
+  .report-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .report-table tbody tr{padding:8px 0}.report-table tbody tr+tr{border-top:1px solid var(--line)}
+  .report-table td{display:grid;grid-template-columns:30% minmax(0,1fr);gap:10px;padding:4px 12px;border:0}
+  .report-table td:before{content:attr(data-label);color:var(--muted);font-weight:400}
+}
+@media print{.report-table{overflow:visible}.report-table tr{break-inside:avoid}.report-table th,.report-table td{min-width:0}}
 </style>
 </head>
 <body>
 <div class="toolbar-wrap"><header class="toolbar"><div class="toolbar-heading"><svg class="app-mark" width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17M7 7h10M7 17h10" stroke="currentColor" stroke-width="1.5"/><circle cx="6" cy="6" r="3" fill="currentColor"/><circle cx="18" cy="6" r="2.5" fill="currentColor"/><circle cx="6" cy="18" r="2.5" fill="currentColor"/><circle cx="18" cy="18" r="3" fill="currentColor"/></svg><span>模型进度</span></div><button id="appearance-button" class="tool-button" type="button" aria-haspopup="dialog" aria-controls="appearance-dialog"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.6"/><path d="M12 4a8 8 0 010 16V4z" fill="currentColor"/></svg>显示</button></header></div>
 <main>
-<header class="page-heading enter"><h1 id="project-title">模型进度</h1><div class="page-meta"><span>已保存记录 · 非实时</span><time id="updated-time" hidden></time></div></header>
+<header class="page-heading enter"><h1 id="project-title">模型进度</h1><div class="page-meta"><span id="current-stage"></span><span>已保存记录 · 非实时</span><time id="updated-time" hidden></time></div></header>
+<p class="next-action" id="next-action" hidden><strong>下一步</strong><span id="action-text"></span></p>
 <div class="overview">
 <section class="enter" aria-labelledby="components-label"><h2 class="group-label" id="components-label">模型组成</h2><div id="components" class="components group" aria-label="模型部分"></div></section>
 <section class="enter" aria-labelledby="checks-label"><h2 class="group-label" id="checks-label">验证状态</h2><div id="checks" class="checks group" aria-label="验证状态"></div></section>
 </div>
 <details id="warnings" class="warnings" hidden><summary><span class="fold-title" id="warning-title">待处理</span></summary><div class="details-body"><ul id="warning-list"></ul></div></details>
+<details id="review-notes" class="warnings review-notes" hidden><summary><span class="fold-title" id="notes-title">本次检查范围</span></summary><div class="details-body"><ul id="notes-list"></ul></div></details>
 <h2 class="group-label">方法与结果</h2>
 <details class="fold" id="construction"><summary><span class="section-icon" aria-hidden="true"><svg width="21" height="21" viewBox="0 0 24 24" fill="none"><path d="M5 5h14v14H5zM9 5v14M9 10h10M9 14h10" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></span><span class="fold-title" id="construction-title">构建说明</span><span class="fold-count" id="construction-count"></span></summary><div id="steps" class="content details-body"></div></details>
 <details class="fold" id="figure-fold"><summary><span class="section-icon" aria-hidden="true"><svg width="21" height="21" viewBox="0 0 24 24" fill="none"><path d="M4 4v16h16M7 15l4-5 4 3 5-7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="fold-title" id="figure-title">结果图</span><span class="fold-count" id="figure-count"></span></summary><div id="figures" class="content details-body"></div></details>
@@ -82,12 +99,15 @@ byId("reduce-transparency").addEventListener("change",event=>{preferences.reduce
 if(data.project_name){byId("project-title").textContent=data.project_name;document.title=data.project_name+" · 模型进度";}
 if(data.generated_utc){const date=new Date(data.generated_utc);if(!Number.isNaN(date.getTime())){const time=byId("updated-time");time.dateTime=date.toISOString();time.textContent="更新于 "+date.toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});time.hidden=false;}}
 function make(tag,text,cls){const element=document.createElement(tag);if(text!==undefined&&text!==null)element.textContent=String(text);if(cls)element.className=cls;return element;}
-const labels={pending:"未完成",unverified:"尚未确认",running:"进行中",blocked:"受阻",failed:"未通过",not_applicable:"未纳入",not_satisfied:"未满足",not_supported:"未获支持",not_evaluated:"待评价",not_answered:"未回答",partially_answered:"部分回答"};
+const stages={start:"开始研究",resume:"恢复任务",transition:"阶段检查",delivery:"交付检查"};
+byId("current-stage").textContent=(stages[data.checkpoint]||"研究记录")+" · 模型 "+data.model_version;
+if(!data.report_complete)byId("report-fold").querySelector(".fold-title").textContent="研究报告（待核对）";
+const labels={pending:"未完成",unverified:"尚未确认",running:"记录为进行中",blocked:"受阻",failed:"未通过",not_applicable:"未纳入",not_satisfied:"未满足",not_supported:"未获支持",tested_negative:"已检验，未获支持",inconclusive:"已评价，尚不能判断",not_evaluated:"待评价",not_answered:"未回答",partially_answered:"部分回答"};
 const passed={execution:"已运行",calibration:"已满足",independent_evaluation:"已支持",scientific_answer:"已回答",delivery:"已齐全"};
 function status(row){
  const checked=row.checked===true&&row.state==="verified";
  const state=checked?"verified":Object.hasOwn(labels,row.state)?row.state:"unverified";
- const symbols={verified:"✓",running:"·",blocked:"Ⅱ",failed:"×",not_satisfied:"×",not_supported:"×",not_applicable:"—"};
+ const symbols={verified:"✓",running:"·",blocked:"Ⅱ",failed:"×",not_satisfied:"×",not_supported:"×",tested_negative:"−",inconclusive:"?",not_applicable:"—"};
  const node=make("span",null,"status "+state),icon=make("span",symbols[state]||"", "status-icon");icon.setAttribute("aria-hidden","true");node.append(icon,make("span",checked?(passed[row.id]||"已完成"):labels[state]));return node;
 }
 const foldAnimations=new WeakMap();
@@ -126,7 +146,8 @@ byId("appearance-button").addEventListener("click",()=>openDialog(byId("appearan
 byId("appearance-close").addEventListener("click",()=>closeDialog(byId("appearance-dialog")));
 byId("preview-close").addEventListener("click",()=>closeDialog(byId("figure-dialog")));
 byId("image-size").addEventListener("click",()=>{const active=byId("preview-canvas").classList.toggle("actual-size");byId("image-size").setAttribute("aria-pressed",String(active));byId("image-size").textContent=active?"适合窗口":"原始大小";});
-function showFigure(figure,image,index){byId("preview-title").textContent="图 "+figure.id+(figure.images.length>1?" · "+(index+1)+"/"+figure.images.length:"");byId("preview-caption").textContent=(figure.caption||"未记录图注。")+"\n"+(depictions[figure.depiction]||"性质未说明");byId("preview-image").src=image.uri;byId("preview-image").alt=figure.caption||"图 "+figure.id;byId("preview-canvas").classList.remove("actual-size");byId("image-size").setAttribute("aria-pressed","false");byId("image-size").textContent="原始大小";openDialog(byId("figure-dialog"));}
+function figureKind(figure){return (figure.historical?"历史图 · ":"")+(depictions[figure.depiction]||"性质未说明");}
+function showFigure(figure,image,index){byId("preview-title").textContent="图 "+figure.id+(figure.images.length>1?" · "+(index+1)+"/"+figure.images.length:"");byId("preview-caption").textContent=(figure.caption||"未记录图注。")+"\n"+figureKind(figure);byId("preview-image").src=image.uri;byId("preview-image").alt=figure.caption||"图 "+figure.id;byId("preview-canvas").classList.remove("actual-size");byId("image-size").setAttribute("aria-pressed","false");byId("image-size").textContent="原始大小";openDialog(byId("figure-dialog"));}
 const rows=data.rows||[];
 rows.filter(row=>row.kind==="component").forEach(row=>{const element=make("div",null,"component");element.append(make("span",row.title,"row-title"),status(row));byId("components").appendChild(element);});
 if(!byId("components").childElementCount)byId("components").appendChild(make("p","尚无模型组成记录。","content empty"));
@@ -137,14 +158,62 @@ byId("construction-count").textContent=steps.filter(row=>row.checked===true&&row
 byId("construction-count").setAttribute("aria-label","已完成并检查的步骤 / 已登记步骤");
 steps.forEach(step=>{const element=make("details",null,"step"),head=make("summary"),body=make("div",null,"details-body");head.append(make("span",step.title,"row-title"),status(step));body.append(make("small","方法"),make("p",step.method||"未记录构建方法。","text"),make("small","结果"),make("p",step.result||"未记录结果。","text"));figureLinks(step.figure_ids,body);element.append(head,body);byId("steps").appendChild(element);});
 if(!steps.length)byId("steps").appendChild(make("p","尚无构建记录。","empty"));
-const depictions={schematic:"示意图",actual_model:"实际模型",data_result:"实际结果",unspecified:"性质未说明"};
-const figures=data.figures||[];byId("figure-count").textContent=String(figures.length);
-figures.forEach(figure=>{const element=make("figure",null,"figure");element.id="figure-"+figure.id;element.appendChild(make("figcaption","图 "+figure.id+" · "+(depictions[figure.depiction]||"性质未说明")));if(figure.caption)element.appendChild(make("p",figure.caption));figure.images.forEach((image,index)=>{const button=make("button",null,"figure-open");button.type="button";button.setAttribute("aria-label","放大查看图 "+figure.id+(figure.images.length>1?"，第 "+(index+1)+" 张":""));button.setAttribute("aria-haspopup","dialog");button.setAttribute("aria-controls","figure-dialog");const img=make("img");img.src=image.uri;img.alt=figure.caption||"图 "+figure.id;img.loading="lazy";button.appendChild(img);button.addEventListener("click",()=>showFigure(figure,image,index));element.append(button,make("span","点按图件放大查看","figure-hint"));});figure.unavailable.forEach(reason=>element.appendChild(make("p","未显示："+reason,"muted")));if(!figure.images.length&&!figure.unavailable.length)element.appendChild(make("p","暂无图件。","muted"));byId("figures").appendChild(element);});
+const depictions={schematic:"示意图",actual_model:"实际模型",data_result:"实际结果",mixed:"多类图版，详见图注",unspecified:"性质未说明"};
+const figures=data.figures||[];
+const visibleFigures=figures.filter(figure=>figure.images.length).length;
+byId("figure-count").textContent=visibleFigures===figures.length?String(figures.length):"可查看 "+visibleFigures+"/"+figures.length;
+figures.forEach(figure=>{
+ const element=make("figure",null,"figure");element.id="figure-"+figure.id;
+ element.appendChild(make("figcaption","图 "+figure.id+" · "+figureKind(figure)));
+ if(figure.caption)element.appendChild(make("p",figure.caption));
+ figure.images.forEach((image,index)=>{
+  const button=make("button",null,"figure-open");button.type="button";
+  button.setAttribute("aria-label","放大查看图 "+figure.id+(figure.images.length>1?"，第 "+(index+1)+" 张":""));
+  button.setAttribute("aria-haspopup","dialog");button.setAttribute("aria-controls","figure-dialog");
+  const img=make("img"),hint=make("span","点按图件放大查看","figure-hint");
+  img.addEventListener("error",()=>{button.hidden=true;hint.textContent="当前浏览器无法显示该图，请核对导出文件。";});
+  img.src=image.uri;img.alt=figure.caption||"图 "+figure.id;img.loading="lazy";
+  button.appendChild(img);button.addEventListener("click",()=>showFigure(figure,image,index));element.append(button,hint);
+ });
+ figure.unavailable.forEach(reason=>element.appendChild(make("p","未显示："+reason,"muted")));
+ if(!figure.images.length&&!figure.unavailable.length)element.appendChild(make("p","暂无图件。","muted"));
+ byId("figures").appendChild(element);
+});
 if(!figures.length)byId("figures").appendChild(make("p","暂无图件。","empty"));
-(data.sections||[]).forEach((section,index)=>{const element=make("article",null,"section");element.append(make("h3",(index+1)+". "+section.title),make("div",section.text||"尚未完成。","text"));(section.equations||[]).forEach(equation=>{if(equation.formula&&!(section.text||" ").includes(equation.formula))element.appendChild(make("div",equation.formula,"formula"));if(equation.symbols_units&&!(section.text||" ").includes(equation.symbols_units))element.appendChild(make("small",equation.symbols_units));});figureLinks(section.figure_ids,element);byId("delivery").appendChild(element);});
+function reportBlock(block){
+ if(!block.header)return make("div",block.text,"text");
+ const box=make("div",null,"report-table"),table=make("table"),head=table.createTHead().insertRow(),body=table.createTBody();
+ block.header.forEach(label=>{const th=make("th",label);th.scope="col";head.appendChild(th);});
+ block.rows.forEach(values=>{
+  const row=body.insertRow();
+  values.forEach((value,i)=>{const cell=make("td",value);cell.dataset.label=block.header[i];row.appendChild(cell);});
+ });
+ box.appendChild(table);
+ return box;
+}
+(data.sections||[]).forEach((section,index)=>{
+ const element=make("article",null,"section"),text=section.text||"尚未完成。";
+ element.appendChild(make("h3",(index+1)+". "+section.title));
+ const blocks=section.blocks?.length ? section.blocks : [{text}];
+ blocks.forEach(block=>element.appendChild(reportBlock(block)));
+ (section.equations||[]).forEach(equation=>{
+  if(equation.formula&&!text.includes(equation.formula))element.appendChild(make("div",equation.formula,"formula"));
+  if(equation.symbols_units&&!text.includes(equation.symbols_units))element.appendChild(make("small",equation.symbols_units));
+ });
+ figureLinks(section.figure_ids,element);
+ byId("delivery").appendChild(element);
+});
 if(data.followup_answers&&data.followup_answers.length){const element=make("article",null,"section");element.appendChild(make("h3","补充答复"));data.followup_answers.forEach(answer=>element.appendChild(make("p",answer.text,"text")));byId("delivery").appendChild(element);}
 if(data.report_uri){byId("download-report").href=data.report_uri;byId("download-report").hidden=false;}
-if(data.warnings&&data.warnings.length){byId("warnings").hidden=false;byId("warning-title").textContent="待处理 · "+data.warnings.length;data.warnings.forEach(warning=>byId("warning-list").appendChild(make("li",warning)));}
+function showMessages(items,fold,title,list,label){
+ if(!items||!items.length)return;
+ byId(fold).hidden=false;
+ byId(title).textContent=label+" · "+items.length;
+ items.forEach(message=>byId(list).appendChild(make("li",message)));
+}
+showMessages(data.warnings,"warnings","warning-title","warning-list","待处理");
+showMessages(data.review_notes,"review-notes","notes-title","notes-list","本次检查范围");
+if(data.next_action){byId("next-action").hidden=false;byId("action-text").textContent=data.next_action;}
 byId("metadata").appendChild(make("div",data.title,"text"));
 [["模型",data.model_version],["计划",data.plan_id],["分析",data.analysis_id],["生成时间",data.generated_utc]].forEach(pair=>byId("metadata").appendChild(make("div",pair[0]+"："+(pair[1]||"未记录"))));
 byId("metadata").appendChild(make("p",data.scope,"text"));Object.keys(data.sources||{}).forEach(name=>byId("sources").appendChild(make("div",name)));

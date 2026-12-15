@@ -92,6 +92,16 @@ class InterventionContrastsTests(unittest.TestCase):
         self.rows[1]["count"] = 0
         self.assertEqual(self.result()["status"], "failed")
 
+    def test_tiny_nonzero_delivery_is_not_a_zero_input(self):
+        self.rows[1]["delivered"] = "1e-999"
+        self.assertEqual(self.result()["status"], "failed")
+
+    def test_other_arm_cannot_hide_an_additional_active_row(self):
+        self.rows.append(dict(self.rows[0], arm=" active "))
+        for claim in self.spec["claims"]:
+            claim["other_arms"] = [" active "]
+        self.assertEqual(self.result()["status"], "failed")
+
     def test_zero_input_comparison_may_not_disable_rule(self):
         self.rows[1].update(update_enabled=0, update_delta=0)
         self.assertEqual(self.result()["status"], "failed")

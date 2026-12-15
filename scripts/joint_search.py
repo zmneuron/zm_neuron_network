@@ -14,7 +14,7 @@ from check_records import fingerprint as file_digest, local, read, require, veri
 
 def _labels(values, name):
     require(isinstance(values, list) and values and all(
-        isinstance(v, str) and v.strip() or type(v) is int for v in values
+        isinstance(v, str) and v and v.strip() == v or type(v) is int for v in values
     ), f"{name} 须列出条件名或重复标识")
     require(len(set(map(str, values))) == len(values), f"{name} 存在重复标识")
     return values
@@ -40,7 +40,8 @@ def check_design(root: Path, space, configurations):
     for path, values in axes.items():
         require(isinstance(values, list) and len(values) >= 2 and all(finite(v) for v in values)
                 and len(set(values)) == len(values), f"独立待估参数须有多个不同的有限候选值：{path}")
-    rule = space.get("mismatch_contrast")
+    from mismatch import _fixed, contrast_axes
+    rule = contrast_axes(space, configurations)
     if rule is not None:
         require(set(rule["parameter_paths"]) == set(axes) and not rule.get("representation_path"),
                 "首轮联合搜索使用同一模型，失配对照的独立参数须与组合轴一致")
@@ -49,11 +50,9 @@ def check_design(root: Path, space, configurations):
     reference = read(local(root, design["reference_ref"]))
     original = tuple(pointer(reference, p) for p in order)
     require(all(finite(v) for v in original), "原始配置缺少待估参数的有限参考值")
-    from mismatch import _fixed, contrast_axes
     derived = design.get("derived", {})
     require(isinstance(derived, dict), "派生量须对应具体配置字段与计算式")
     paths = order + list(derived)
-    contrast_axes(space, configurations)
     equations = {}
     for path, formula in derived.items():
         require(isinstance(formula, dict) and isinstance(formula.get("operands"), list) and formula["operands"],
@@ -65,11 +64,14 @@ def check_design(root: Path, space, configurations):
     fixed = _fixed(reference, paths)
     tasks = task_axes(space)
     output = design.get("task_output")
-    require(isinstance(output, str) and output.endswith(".csv") and ":" not in output and "\\" not in output
+    require(isinstance(output, str) and output.endswith(".csv") and not any(c in output for c in "\\:*?#[]")
             and not PurePosixPath(output).is_absolute() and ".." not in PurePosixPath(output).parts
             and PurePosixPath(output).as_posix() == output, "task_output 须为本次模拟输出目录内的 CSV 相对路径")
     require(set(configurations) == set(tasks["config_ref"]), "组合须与事前登记的实际配置文件逐一对应")
     scheduled = set()
+    if design["reference_ref"] in configurations:
+        require(fingerprint(configurations[design["reference_ref"]]) == fingerprint(reference),
+                "原始配置与同名候选文件不一致")
     for ref, config in {design["reference_ref"]: reference, **configurations}.items():
         require(_fixed(config, paths) == fixed, f"固定参数、方程或结构在不同组合间发生变化：{ref}")
         for path, formula in derived.items():
@@ -77,7 +79,7 @@ def check_design(root: Path, space, configurations):
             recorded = pointer(config, path)
             require(finite(recorded) and all(map(finite, numbers)), f"派生量或其上游缺少有限数值：{ref} {path}")
             value = arithmetic_result(formula.get("operation"), numbers, path)
-            require(math.isfinite(value) and math.isclose(recorded, value, rel_tol=1e-9),
+            require(finite(value) and math.isclose(recorded, value, rel_tol=1e-9),
                     f"派生量与方程不一致：{ref} {path}")
     for ref, config in configurations.items():
         point = tuple(pointer(config, p) for p in order)
@@ -129,6 +131,28 @@ def check_design(root: Path, space, configurations):
                 sampled_ranges=sampled_ranges, reference_fingerprint=fingerprint(reference))
 
 
+def _task_rows(path, axes, allowed):
+    """Keep one unambiguous status per task per run. Separate runs can document retries."""
+    states = {}
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = csv.DictReader(stream, strict=True)
+            header = rows.fieldnames or []
+            require(len(set(header)) == len(header) and all(k.strip() for k in header)
+                    and set(axes) | {"status"} <= set(header),
+                    f"联合任务结果表头重名或缺少组合、条件、重复或状态列：{path.name}")
+            for row in rows:
+                require(None not in row and None not in row.values(), f"联合任务结果行与表头不符：{path.name}")
+                slot = tuple(row[name] for name in axes)
+                require(all(v in options for v, options in zip(slot, allowed)), f"运行含未登记的联合任务：{slot}")
+                state = row["status"]
+                require(state in {"completed", "failed", "partial", "pending"}, f"未知任务状态：{slot}")
+                require(states.setdefault(slot, state) == state, f"同一运行内的联合任务状态冲突：{slot}")
+    except csv.Error as error:
+        raise ValueError(f"联合任务 CSV 格式无效：{path.name} {error}") from error
+    return states.items()
+
+
 def check_runs(root, saved, plan_id, runs, model_version):
     """Count distinct completed parameter/condition/repeat slots from archived simulator outputs."""
     space_file = local(root, saved["ref"])
@@ -139,11 +163,14 @@ def check_runs(root, saved, plan_id, runs, model_version):
     require(fingerprint(read(local(root, design["reference_ref"]))) == summary["reference_fingerprint"]
             and file_digest(local(root, space["rationale_ref"])) == saved["rationale_sha256"],
             "原始对照配置或联合搜索的事前依据已改变")
-    file_hashes = {}
+    file_hashes, configurations = {}, {}
     for ref, digest in saved["configs"].items():
         path = local(root, ref)
-        require(fingerprint(read(path)) == digest, f"事前登记的候选配置已改变：{ref}")
+        configurations[ref] = read(path)
+        require(fingerprint(configurations[ref]) == digest, f"事前登记的候选配置已改变：{ref}")
         file_hashes[ref] = file_digest(path)
+    require(fingerprint(check_design(root, space, configurations)) == fingerprint(summary),
+            "联合搜索的任务数或覆盖范围与事前配置不一致")
     axes = task_axes(space)
     allowed = [set(map(str, vals)) for vals in axes.values()]
     completed, attempted, failed = set(), set(), set()
@@ -166,23 +193,17 @@ def check_runs(root, saved, plan_id, runs, model_version):
         require(file_digest(local(root, output)) == run["output_sha256"][output], f"本次任务结果已改变：{output}")
         resolved = fingerprint(read(local(root, run["config_ref"])))
         solver = fingerprint(run["code_sha256"])
-        with local(root, output).open(encoding="utf-8-sig", newline="") as stream:
-            rows = csv.DictReader(stream)
-            require(set(axes) | {"status"} <= set(rows.fieldnames or []), f"联合任务结果缺少组合、条件、重复或状态列：{output}")
-            for row in rows:
-                slot = tuple(row[name] for name in axes)
-                require(all(v in options for v, options in zip(slot, allowed)), f"运行含未登记的联合任务：{slot}")
-                cfg = slot[0]
-                require(saved["configs"][cfg] == resolved or run["input_sha256"].get(cfg) == file_hashes[cfg],
-                        f"运行未使用这项任务的登记配置：{cfg}")
-                require(row["status"] in {"completed", "failed", "partial", "pending"}, f"未知任务状态：{slot}")
-                if row["status"] != "pending":
-                    attempted.add(slot)
-                if run["status"] == "completed" and row["status"] == "completed":
-                    completed.add(slot)
-                    code_versions.add(solver)
-                elif row["status"] != "pending":
-                    failed.add(slot)
+        for slot, state in _task_rows(local(root, output), axes, allowed):
+            cfg = slot[0]
+            require(saved["configs"][cfg] == resolved or run["input_sha256"].get(cfg) == file_hashes[cfg],
+                    f"运行未使用这项任务的登记配置：{cfg}")
+            if state != "pending":
+                attempted.add(slot)
+            if run["status"] == "completed" and state == "completed":
+                completed.add(slot)
+                code_versions.add(solver)
+            elif state != "pending":
+                failed.add(slot)
     require(len(code_versions) <= 1, "同一版本号包含不同的模拟代码，须按实际版本分别核对联合搜索")
     remaining = summary["development_tasks"] - len(completed)
     examples = []

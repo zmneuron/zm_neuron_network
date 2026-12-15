@@ -21,7 +21,10 @@ def require(condition, message):
 
 
 def finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def fingerprint(value):
@@ -74,6 +77,8 @@ def _missing_identity(value):
 def _registered_origin(root, data):
     from check_records import local
     primary = local(root, data["source_ref"])
+    if primary.suffix.lower() in _CODE_SUFFIXES or _recorded_simulation(root, primary):
+        return False
     identity = data.get("source_id")
     if not _missing_identity(identity):
         # Local acquisition names and public accessions need no universal identifier format.
@@ -95,25 +100,32 @@ def _registered_origin(root, data):
                 ".bdf": header.startswith(b"\xffBIOSEMI"), ".dcm": header[128:132] == b"DICM"}[primary.suffix.lower()]
     if primary.suffix.lower() in {".csv", ".tsv"}:
         with primary.open(encoding="utf-8-sig", newline="") as stream:
-            rows = csv.DictReader(stream, delimiter="\t" if primary.suffix.lower() == ".tsv" else ",")
-            keys = [k for k in rows.fieldnames or [] if re.fullmatch(
+            rows = csv.DictReader(stream, strict=True, delimiter="\t" if primary.suffix.lower() == ".tsv" else ",")
+            header = rows.fieldnames or []
+            if not header or len(header) != len(set(header)):
+                return False
+            keys = [k for k in header if re.fullmatch(
                 r"(?:acquisition|experiment|cohort|recording|session|source)[ _-]*(?:id|number)|doi|pmid|accession|"
                 r"(?:采集|实验|样本|队列)(?:编号|批次|记录号|标识)", k.strip(), re.I)]
-            first = next(rows, None)
-            return bool(first and any(not _missing_identity(first.get(k)) for k in keys) and
-                        all(any(not _missing_identity(row.get(k)) for k in keys) for row in rows))
+            seen = False
+            for row in rows:
+                if None in row or None in row.values() or not any(not _missing_identity(row[k]) for k in keys):
+                    return False
+                seen = True
+            return seen
     if primary.suffix.lower() not in {".md", ".txt", ".json", ".yaml", ".yml", ".html"}:
         return False
     with primary.open(encoding="utf-8-sig", errors="replace") as stream:
         note = stream.read(131072)
     # Accept varied public identifiers and a local laboratory's own acquisition register.
     # An ordinary table of target values contains no independent experiment identity.
+    anchor = data["source_ref"].partition("#")[2].strip()
     return bool(re.search(r"https?://\S+|\b10\.\d{4,9}/\S+|\b(?:PMID|PMCID|accession)[\s:#=\x22]+[\w.-]+|"
         r"(?:采集|实验|样本|队列)(?:登记|编号|批次|记录号|标识)[\s:：=#\x22]+[\w.-]+|"
         r"(?:acquisition|experiment|cohort|recording|session)[\s_-]*(?:id|no\.?|number|accession|batch)"
         r"[\s:：=,#\x22]+[\w.-]+", note, re.I)
         or primary.suffix.lower() in {".md", ".txt", ".html"}
-        and (data["source_ref"].partition("#")[2].strip() or
+        and (anchor and anchor.casefold() in note.casefold() or
              re.search(r"\b(?:19|20)\d{2}\b", note) and
              re.search(r"\b(?:fig(?:ure)?\.?|table|page)\s*\d+|[图表页]\s*\d+", note, re.I)))
 
@@ -133,6 +145,9 @@ def _recorded_simulation(root, path):
     return False
 
 
+_CODE_SUFFIXES = {".py", ".pyc", ".ps1", ".sh", ".bat", ".cmd", ".mod", ".hoc", ".jl", ".c", ".cpp"}
+
+
 def has_empirical_target(root, target, selected_datasets):
     """Check the target's own reference, including availability and the registered experiment."""
     from check_records import local
@@ -142,8 +157,7 @@ def has_empirical_target(root, target, selected_datasets):
     try:
         target_ref = target.get("source_ref")
         actual = local(root, target_ref)
-        if actual.suffix.lower() in {".py", ".pyc", ".ps1", ".sh", ".bat", ".cmd", ".mod", ".hoc",
-                                      ".jl", ".c", ".cpp"} or _recorded_simulation(root, actual):
+        if actual.suffix.lower() in _CODE_SUFFIXES or _recorded_simulation(root, actual):
             return False
         direct, attached = [], []
         anchor = target_ref.partition("#")[2]
@@ -170,15 +184,16 @@ def registered_empirical_datasets(selected, captured):
     selected = selected.values() if isinstance(selected, dict) else selected
     frozen = captured if isinstance(captured, dict) else {d["id"]: d for d in captured}
     keys = ("kind", "role", "source_ref", "source_id", "files", "source_class", "evidence_type", "origin", "available", "comparable",
-            "conditions", "context", "observation_ids", "unit_column", "unit_where", "units_ref", "unit_join")
-    registered = [d if d.get("id") in frozen and all(d.get(k) == frozen[d["id"]].get(k) for k in keys)
+            "conditions", "context", "observation_ids", "unit_column", "unit_where", "units_ref", "unit_join",
+            "observations_ref", "value_column", "fields", "measurement_ref")
+    def origin(d):
+        return fingerprint([d.get(k) for k in keys])
+    registered = [d if d.get("id") in frozen and origin(d) == origin(frozen[d["id"]])
                   else dict(d, kind="unverified", available=False) for d in selected]
     ids = {d.get("id") for d in registered}
-    linked = {ref.partition("#")[0] for d in registered for ref in [d.get("source_ref"), *d.get("files", [])] if ref}
-    # Omitting the owner of an attached technical table does not make that table empirical.
-    registered.extend(d for key, d in frozen.items() if key not in ids and
-                      diagnostic_source(d) and
-                      (d.get("source_ref") or "").partition("#")[0] in linked)
+    # Resolve owners at the target, where the project root is known. A "./" alias
+    # must not hide the registered origin of an attached technical table.
+    registered.extend(d for key, d in frozen.items() if key not in ids and diagnostic_source(d))
     return registered
 
 
@@ -217,15 +232,7 @@ def apply_empirical_sources(root, targets, selected_datasets, score, *, diagnost
         return score
     rows = [dict(row, state="pending", violation=None, reason="empirical_calibration_source_missing")
             if row["id"] in missing and row["state"] != "invalid" else row.copy() for row in score["rows"]]
-    required = [r for r in rows if r["required"]]
-    states = {r["state"] for r in required}
-    status = ("invalid_run" if score["status"] == "invalid_run" else "infeasible" if "unmet" in states
-              else "pending" if not required or "pending" in states else "passed")
-    distances = [r["violation"] for r in required]
-    grounded = [r["violation"] for r in rows if r["id"] not in missing]
-    complete = distances and all(v is not None for v in distances)
-    return dict(score, rows=rows, status=status, max_required_violation=max(distances) if complete else None,
-                aggregate_score=sum(v*v for v in grounded) if complete and all(v is not None for v in grounded) else None)
+    return dict(score, rows=rows, **_summary(rows, exclude=missing))
 
 
 def validate_targets(targets):
@@ -247,7 +254,8 @@ def validate_targets(targets):
             precision.validate(target)
         criterion = target.get("criterion")
         if criterion is None:
-            require(bool(target.get("unavailable_reason")), "Explain unavailable criterion")
+            reason = target.get("unavailable_reason")
+            require(isinstance(reason, str) and reason.strip(), "Explain unavailable criterion")
             continue
         require(isinstance(criterion, dict), "Criterion must be an object")
         kind = criterion.get("kind")
@@ -307,12 +315,47 @@ def _score_unit_interval(row, target, observation, recorded):
     if interval is None or interval[0] == interval[1]:
         row["reason"] = "insufficient_independent_units" if interval is None else "zero_observed_interval_width"
         return
+    _score_interval(row, target, interval)
+
+
+def _score_interval(row, target, interval):
     state = _interval_state(interval, target["criterion"])
     row.update(estimate_interval=interval, state=state)
     if state == "pending":
         row["reason"] = "interval_crosses_criterion"
     else:
-        row["violation"] = _within(value, target["criterion"])[1] / target["scale"]
+        _normalized_error(row, target, _within(row["value"], target["criterion"])[1])
+
+
+def _normalized_error(row, target, distance):
+    try:
+        error = distance / target["scale"]
+    except OverflowError:
+        error = None
+    if not finite(error) or (distance != 0 and error == 0):
+        row.update(state="invalid", reason="normalized_error_out_of_range", violation=None)
+    else:
+        row["violation"] = error
+
+
+def _summary(rows, *, exclude=()):
+    """An unresolved interval or invalid number must not become a zero ranking loss."""
+    required = [r for r in rows if r["required"]]
+    states = {r["state"] for r in required}
+    status = ("invalid_run" if any(r["state"] == "invalid" for r in rows)
+              else "infeasible" if "unmet" in states
+              else "passed" if states == {"passed"} else "pending")
+    distances = [r["violation"] for r in required]
+    all_distances = [r["violation"] for r in rows if r["id"] not in exclude]
+    maximum = aggregate = None
+    if status != "invalid_run":
+        if distances and all(map(finite, distances)):
+            maximum = max(distances)
+        if all_distances and all(map(finite, all_distances)) and (not exclude or maximum is not None):
+            total = sum(v * v for v in all_distances)
+            if finite(total) and (total != 0 or not any(all_distances)):
+                aggregate = total
+    return dict(status=status, max_required_violation=maximum, aggregate_score=aggregate)
 
 
 def score_targets(targets, measurements, *, candidate_id, config, data_role, run_status="completed",
@@ -326,7 +369,7 @@ def score_targets(targets, measurements, *, candidate_id, config, data_role, run
     A genuine absent response differs from a missing measurement and failed run.
     """
     validate_targets(targets)
-    require(isinstance(candidate_id, str) and candidate_id, "Missing candidate identity")
+    require(isinstance(candidate_id, str) and candidate_id.strip(), "Missing candidate identity")
     require(isinstance(config, dict), "Configuration must be an object")
     selected = [t for t in targets if t["data_role"] == data_role]
     require(selected and data_role in ("calibration", "evaluation", "reference"), "No targets for requested data role")
@@ -356,10 +399,14 @@ def score_targets(targets, measurements, *, candidate_id, config, data_role, run
         elif criterion is None:
             row["reason"] = "criterion_unavailable"
         else:
+            require(isinstance(observation, dict), "Measurement must be an object")
             for key in ("metric", "condition", "unit", "statistic", "data_role"):
                 require(observation.get(key) == target[key], f"Measurement/target mismatch: {target['id']}.{key}")
             state = observation.get("status")
             require(state in ("observed", "no_response", "missing"), "Unknown measurement status")
+            if state == "observed" and observation.get("source") is not None:
+                from measurements import check_statistic
+                check_statistic(target, observation["source"])
             if state == "no_response":
                 require(observation.get("value") is None, "Absent feature must not carry an invented value")
                 if target.get("uncertainty_rule") == UNIT_MEAN_CI95:
@@ -367,6 +414,7 @@ def score_targets(targets, measurements, *, candidate_id, config, data_role, run
                 else:
                     row.update(state="unmet", reason="feature_absent")
             elif state == "missing":
+                require(observation.get("value") is None, "Missing measurement cannot carry an observed value")
                 row["reason"] = "measurement_missing"
             elif not finite(observation.get("value")):
                 row.update(state="invalid", reason="nonfinite_measurement")
@@ -374,34 +422,44 @@ def score_targets(targets, measurements, *, candidate_id, config, data_role, run
                 _score_unit_interval(row, target, observation, recorded)
             else:
                 value = observation["value"]
-                passed, distance = _within(value, criterion)
-                row.update(value=value, state="passed" if passed else "unmet", violation=distance / target["scale"])
+                row["value"] = value
                 if target.get("uncertainty_rule", "point") == "contained_interval":
                     interval = observation.get("estimate_interval")
+                    meaning = observation.get("interval_meaning")
                     require(isinstance(interval, list) and len(interval) == 2 and all(finite(v) for v in interval)
-                            and interval[0] <= value <= interval[1] and bool(observation.get("interval_meaning")),
+                            and interval[0] <= value <= interval[1] and isinstance(meaning, str) and meaning.strip(),
                             "Define the estimate interval and its meaning")
-                    row["state"] = _interval_state(interval, criterion)
-                    row["estimate_interval"] = interval
+                    _score_interval(row, target, interval)
+                else:
+                    passed, distance = _within(value, criterion)
+                    row["state"] = "passed" if passed else "unmet"
+                    _normalized_error(row, target, distance)
         report["rows"].append(row)
-    required = [r for r in report["rows"] if r["required"]]
-    states = {r["state"] for r in required}
-    report["status"] = ("invalid_run" if any(r["state"] == "invalid" for r in report["rows"])
-                        else "infeasible" if "unmet" in states
-                        else "pending" if not required or "pending" in states else "passed")
-    distances = [r["violation"] for r in required]
-    if distances and all(v is not None for v in distances):
-        report["max_required_violation"] = max(distances)
-    all_distances = [r["violation"] for r in report["rows"]]
-    if all_distances and all(v is not None for v in all_distances):
-        report["aggregate_score"] = sum(v * v for v in all_distances)
+    report.update(_summary(report["rows"]))
     return report
+
+
+def _require_passed_rows(report):
+    require(isinstance(report.get("candidate_id"), str) and report["candidate_id"].strip(),
+            "Missing candidate identity")
+    rows = report.get("rows")
+    require(isinstance(rows, list) and rows and all(
+        isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip()
+        and type(r.get("required")) is bool and r.get("state") in {"passed", "unmet", "pending"}
+        for r in rows), "Missing or invalid per-target results")
+    require(len({r["id"] for r in rows}) == len(rows) and any(r["required"] for r in rows)
+            and all(not r["required"] or r["state"] == "passed" and finite(r.get("value"))
+                    and finite(r.get("violation")) and r["violation"] == 0 for r in rows),
+            "Required targets do not substantiate the stated pass")
+    require(isinstance(report.get("criteria_fingerprint"), str) and report["criteria_fingerprint"].strip(),
+            "Missing criteria fingerprint")
 
 
 def freeze_candidate(report, config, *, evaluation_criteria_fingerprint=None):
     """Freeze a development-selected candidate before looking at evaluation outcomes."""
     require(report.get("data_role") == "calibration" and report.get("status") == "passed", "Candidate has not passed calibration")
     require(report.get("config_fingerprint") == fingerprint(config), "Candidate configuration changed")
+    _require_passed_rows(report)
     return dict(candidate_id=report["candidate_id"], config_fingerprint=fingerprint(config),
                 calibration_criteria_fingerprint=report["criteria_fingerprint"],
                 evaluation_criteria_fingerprint=evaluation_criteria_fingerprint,
@@ -411,13 +469,21 @@ def freeze_candidate(report, config, *, evaluation_criteria_fingerprint=None):
 def assess_adoption(frozen, config, evaluation=None, *, require_evaluation=True):
     """Return a decision, never mutate an adopted model or pick by held-out score."""
     require(frozen.get("config_fingerprint") == fingerprint(config), "Frozen configuration changed; do not average accepted parameters")
+    require(all(isinstance(frozen.get(k), str) and frozen[k].strip()
+                for k in ("candidate_id", "calibration_report_fingerprint", "calibration_criteria_fingerprint")),
+            "Missing calibrated candidate record")
+    require(type(require_evaluation) is bool, "Declare whether evaluation is required")
     if evaluation is None:
         return dict(adoptable=not require_evaluation,
                     status="evaluation_pending" if require_evaluation else "calibrated_without_independent_evaluation")
     require(evaluation.get("data_role") == "evaluation", "Development results cannot stand in for evaluation")
     require(evaluation.get("candidate_id") == frozen["candidate_id"]
             and evaluation.get("config_fingerprint") == frozen["config_fingerprint"], "Evaluation belongs to a different candidate")
-    require(evaluation.get("criteria_fingerprint") == frozen.get("evaluation_criteria_fingerprint"), "Evaluation criteria changed after freezing")
+    expected = frozen.get("evaluation_criteria_fingerprint")
+    require(isinstance(expected, str) and expected.strip() and evaluation.get("criteria_fingerprint") == expected,
+            "Evaluation criteria missing or changed after freezing")
+    if evaluation.get("status") == "passed":
+        _require_passed_rows(evaluation)
     return dict(adoptable=evaluation["status"] == "passed", status="evaluated" if evaluation["status"] == "passed" else "evaluation_" + evaluation["status"])
 
 

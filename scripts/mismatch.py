@@ -136,6 +136,10 @@ def _registered_runs(root, plan, baseline, entries, scores, configs, delivered):
     """Use current empirical scores only. Require all primary targets in each evaluated run."""
     targets = {(ref, t["id"]): t for ref, rows in baseline["criteria"].items() for t in rows
                if t["data_role"] == "calibration" and t["required"]}
+    bindings = defaultdict(set)
+    for req in baseline.get("scope", {}).get("requirements", {}).values():
+        for binding in (req.get("acceptance") or {}).get("comparisons", []):
+            bindings[binding.get("id"), binding.get("targets_ref")].update(binding.get("target_ids", []))
     records = {}
     for name, score in scores.items():
         if score["axis"] != "calibration" or score.get("historical") or score["config_fingerprint"] not in configs:
@@ -147,15 +151,20 @@ def _registered_runs(root, plan, baseline, entries, scores, configs, delivered):
                 != plan["review"].get("baseline_sha256")):
             continue
         observed = records.setdefault((score["config_fingerprint"], run_ref), {})
+        if score["status"] == "invalid_run" or run["status"] != "completed":
+            for key in targets:
+                observed.setdefault(key, set()).add(None)
+            continue
+        bound = bindings.get((name, score["targets_ref"]))
         methods = comparison_procedure(root, entry)
         frozen = [t for t in baseline["criteria"].get(score["targets_ref"], []) if t["data_role"] == "calibration"]
         original = score["criteria_fingerprint"] == calibration.fingerprint(frozen)
         for row in score["rows"]:
             key = score["targets_ref"], row["id"]
-            if key not in targets:
+            if key not in targets or bound is not None and row["id"] not in bound:
                 continue
             values = observed.setdefault(key, set())
-            if not original or key[1] not in methods or row["state"] not in {"passed", "unmet"} or row.get("value") is None:
+            if not original or key[1] not in methods or row["state"] not in {"passed", "unmet"} or not calibration.finite(row.get("value")):
                 values.add(None)
                 continue
             protocol = _procedure_id(root, entry, run, targets[key], methods[key[1]], configs[score["config_fingerprint"]][0], delivered)
@@ -236,9 +245,12 @@ def diagnose(root, plan, baseline, completion, scores, empirical):
                 distance = value - criterion["threshold"]
         gaps.append(dict(row, signed_distance_to_allowed_range=distance))
     missing = [r["target_id"] for r in gaps if r["status"] == "not_evaluated"]
-    result = dict(status="needs_review" if gaps else "no_current_calibration_gap", residuals=gaps,
+    unresolved = bool(gaps) or empirical.get("status") != "satisfied"
+    result = dict(status="needs_review" if unresolved else "no_current_calibration_gap", residuals=gaps,
                   unassessed_targets=missing, contrasts=[])
-    if missing:
+    if unresolved and not gaps:
+        result["next_action"] = "先核对必需校准目标和可比实测记录，尚不能判断当前模型是否达标。"
+    elif missing:
         result["next_action"] = "先核对缺项对应的实测、采样单位、协议和读数，修复能从现有记录重算的部分。"
     elif gaps:
         result["next_action"] = "核对实际输入、量纲、时窗、观测转换和求解精度，再用相同开发资料比较固定模型的联合参数候选。"
@@ -310,7 +322,8 @@ def empirical_agreement(report):
     elif (fit == "satisfied" and calibration_result.get("all_measured") and independent == "supported"
           and axes.get("calibration", {}).get("status") == "satisfied"
           and axes.get("independent_evaluation", {}).get("status") == "supported"
-          and final.get("status") == "passed" and final.get("run_ref") and not report.get("issues")):
+          and final.get("status") == "passed" and final.get("run_ref") and not report.get("issues")
+          and report.get("status", "passed") == "passed"):
         if report.get("final_model_ready"):
             result.update(status="matched", matches_real_data=True)
         else:

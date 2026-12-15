@@ -7,11 +7,17 @@ import json
 import math
 import copy
 import os
+import re
 import statistics
+import stat
 import tempfile
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 import uuid
 from datetime import datetime, timezone
 from itertools import chain
+from functools import wraps
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -20,23 +26,144 @@ def require(condition, message):
         raise ValueError(message)
 
 
+_review_reads = ContextVar("project_review_reads", default=None)
+
+
+class _ReviewReads:
+    """Share repeated reads in one read-only review. No facts survive the call."""
+
+    def __init__(self, root):
+        self.root = root
+        self.paths = {}
+        self.digests = {}
+        self.changed = set()
+
+    def observe(self, path, value):
+        if self.digests.setdefault(path, value) != value:
+            self.changed.add(path)
+
+    def recheck(self):
+        # Resolve again, then hash actual bytes even if size and timestamps agree.
+        for ref, path in self.paths.items():
+            require(local(self.root, ref) == path, f"检查期间文件指向已改变，请重新核对 {ref}")
+        for path, digest in self.digests.items():
+            require(path not in self.changed and _file_digest(path) == digest,
+                    f"检查期间文件内容已改变，请重新核对 {path.name}")
+
+
+def consistent_review(func):
+    """Recheck the inputs once at the end of the outermost project review."""
+    @wraps(func)
+    def review(project, *args, **kwargs):
+        root = Path(project).resolve()
+        outer = _review_reads.get()
+        if outer is not None and outer.root == root:
+            return func(project, *args, **kwargs)
+        inputs = _ReviewReads(root)
+        token = _review_reads.set(inputs)
+        try:
+            result = func(project, *args, **kwargs)
+        finally:
+            _review_reads.reset(token)
+        try:
+            inputs.recheck()
+        except (OSError, ValueError) as error:
+            # A mixed-version report must never display stale axes or release a draft.
+            return dict(status="failed", work_state="repair_required", consistent=False,
+                        checkpoint=result.get("checkpoint"), phase=result.get("phase"),
+                        issues=[*result.get("issues", []), str(error)], checks={}, axes={}, warnings=[],
+                        goal_complete=False, final_model_ready=False, matches_real_data=False,
+                        ready_to_deliver=False, ready_to_send=False, ready_to_send_final_model=False,
+                        stage_report_ready_to_send=False, continue_now=True,
+                        next_action="核实仍在写入的任务和本轮文件，待保存完成后重新检查。")
+        return result
+    return review
+
+
 def local(root, reference):
     require(isinstance(reference, str) and bool(reference.strip()), "Missing file reference")
-    path = (Path(root).resolve() / reference.split("#", 1)[0]).resolve()
-    require(path.is_relative_to(Path(root).resolve()), f"File outside project: {reference}")
-    require(path.is_file() and path.stat().st_size > 0, f"Missing or empty check artifact: {reference}")
+    session = _review_reads.get()
+    ref = reference.split("#", 1)[0]
+    if session is not None and root == session.root:
+        if ref in session.paths:
+            return session.paths[ref]
+        root = session.root
+    else:
+        root = Path(root).resolve()
+    path = (root / ref).resolve()
+    require(path.is_relative_to(root), f"File outside project: {reference}")
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        raise ValueError(f"Missing or empty check artifact: {reference}") from None
+    require(stat.S_ISREG(info.st_mode) and info.st_size > 0, f"Missing or empty check artifact: {reference}")
+    if session is not None and root == session.root:
+        session.paths[ref] = path
     return path
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        require(key not in obj, f"Duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _json_float(token):
+    value = float(token)
+    require(math.isfinite(value), f"Non-finite JSON value: {token}")
+    if value == 0 and re.search("[1-9]", token.lower().partition("e")[0]):
+        raise ValueError(f"Nonzero JSON value rounded to zero: {token}")
+    return value
+
+
+def parse_json(text):
+    """Use the same unambiguous decoding for nested plans, records and scalar CSV fields."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_object, parse_float=_json_float, parse_constant=_json_float)
+    except RecursionError as error:
+        raise ValueError("JSON nesting exceeds the reader's limit") from error
+
+
 def read(path):
-    def invalid(value):
-        raise ValueError(f"Non-finite JSON value: {value}")
-    value = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=invalid)
+    try:
+        payload = path.read_bytes()
+        session = _review_reads.get()
+        if session is not None and path.is_relative_to(session.root):
+            session.observe(path, hashlib.sha256(payload).hexdigest())
+        value = parse_json(payload.decode("utf-8-sig"))
+    except ValueError as error:
+        raise ValueError(f"{path.name}: {error}") from error
     require(isinstance(value, dict), f"Expected JSON object: {path.name}")
     return value
 
 
+def csv_records(path, required=(), *, delimiter=","):
+    """Yield source rows unchanged. A duplicate column must never silently win."""
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle, strict=True, delimiter=delimiter)
+        try:
+            header = reader.fieldnames or []
+            require(header and all(name.strip() for name in header) and len(header) == len(set(header))
+                    and set(required) <= set(header), f"Missing or duplicate columns in {path.name}: {sorted(set(required) - set(header))}")
+            for row in reader:
+                require(None not in row and None not in row.values(), f"Malformed CSV row: {path.name}:{reader.line_num}")
+                yield row
+        except csv.Error as error:
+            raise ValueError(f"Invalid CSV in {path.name}:{reader.line_num}: {error}") from error
+
+
 def fingerprint(path):
+    session = _review_reads.get()
+    if session is not None and path.is_relative_to(session.root):
+        if path not in session.digests:
+            session.observe(path, _file_digest(path))
+        return session.digests[path]
+    return _file_digest(path)
+
+
+def _file_digest(path):
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
@@ -56,7 +183,48 @@ def checked_files(root, values, label):
 
 
 def finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def same_readout(actual, recorded):
+    """Compare recomputed values, not biological acceptance intervals.
+
+    Retain the absolute ceiling for large values. Near zero a fixed tolerance
+    would allow an entire signal measured in amperes to disappear.
+    """
+    if not finite(actual) or not finite(recorded):
+        return False
+    if actual == recorded:
+        return True
+    return abs(actual - recorded) <= min(1e-9, 1e-12 * max(abs(actual), abs(recorded)))
+
+
+def csv_number(text):
+    """CSV readers otherwise turn out-of-range nonzero values into exact zero."""
+    text = text.strip()
+    value = float(text)
+    require(math.isfinite(value), f"Non-finite number: {text}")
+    if value == 0 and re.search("[1-9]", text.lower().partition("e")[0]):
+        raise ValueError(f"Nonzero CSV value rounded to zero: {text}")
+    return value
+
+
+def pointer_tokens(path):
+    require(isinstance(path, str) and path.startswith("/"), f"Config path must be a JSON pointer: {path!r}")
+    require(not re.search(r"~(?![01])", path), f"Invalid JSON pointer escape in {path!r}")
+    return [token.replace("~1", "/").replace("~0", "~") for token in path[1:].split("/")]
+
+
+def same_structure(left, right):
+    """Compare JSON values exactly, with booleans distinct from numeric 0/1."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(same_structure(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(map(same_structure, left, right))
+    return left == right and isinstance(left, bool) == isinstance(right, bool)
 
 
 RUN_SCHEMA = "zm-neuron-run/1"
@@ -75,8 +243,7 @@ def check_run_parameters(config, parameters):
 
     for key, expected in parameters.items():
         actual = config
-        tokens = [key] if not key.startswith("/") else [
-            token.replace("~1", "/").replace("~0", "~") for token in key[1:].split("/")]
+        tokens = [key] if not key.startswith("/") else pointer_tokens(key)
         for token in tokens:
             if isinstance(actual, list):
                 require(token.isascii() and token.isdigit() and str(int(token)) == token and int(token) < len(actual),
@@ -86,6 +253,21 @@ def check_run_parameters(config, parameters):
                 require(isinstance(actual, dict) and token in actual, "Missing planned parameter: " + key)
                 actual = actual[token]
         require(matches(actual, expected), "Resolved configuration differs from planned parameter: " + key)
+
+
+def _check_override(old, new, field):
+    if old is None:
+        return  # A deliberately unset optional field carries no type information.
+    if isinstance(old, list) and isinstance(new, list):
+        for index, (previous, replacement) in enumerate(zip(old, new)):
+            _check_override(previous, replacement, f"{field}/{index}")
+        return
+    if isinstance(old, dict) and isinstance(new, dict):
+        require(old.keys() == new.keys(), f"Override structure mismatch: {field}")
+        for key in old:
+            _check_override(old[key], new[key], f"{field}/{key}")
+        return
+    require(type(old) is type(new) or finite(old) and finite(new), f"Override structure mismatch: {field}")
 
 
 def resolve_config(base, overrides):
@@ -98,11 +280,10 @@ def resolve_config(base, overrides):
     result = copy.deepcopy(base)
     for key, value in overrides.items():
         require(key in base, f"Unknown override key: {key}")
-        if isinstance(value, dict):
-            require(isinstance(base[key], dict), f"Override structure mismatch: {key}")
+        if isinstance(value, dict) and isinstance(base[key], dict):
             result[key] = resolve_config(base[key], value)
         else:
-            require(not isinstance(base[key], dict), f"Override structure mismatch: {key}")
+            _check_override(base[key], value, key)
             result[key] = copy.deepcopy(value)
     json.dumps(result, allow_nan=False)
     return result
@@ -114,7 +295,8 @@ def exact_steps(duration, dt):
     ratio = duration / dt
     require(math.isfinite(ratio), "Time grid exceeds numeric range")
     count = round(ratio)
-    require(math.isclose(count * dt, duration, rel_tol=0, abs_tol=1e-9),
+    # Compare in ticks. An absolute tolerance in physical units loses small pulses.
+    require((duration == 0 or count > 0) and abs(count - ratio) <= min(4 * math.ulp(ratio), 0.125),
             f"Duration {duration} is not representable on time step {dt}")
     return count
 
@@ -123,16 +305,71 @@ def _relative(root, path):
     return path.resolve().relative_to(Path(root).resolve()).as_posix()
 
 
-def _atomic_json(path, value):
-    payload = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                     prefix=".record-", suffix=".tmp", delete=False) as handle:
-        temporary = Path(handle.name)
-        handle.write(payload)
+def publish_bytes(path, payload, *, replace=False, expected=None):
+    """Publish a complete local file. New documents must not overwrite an existing file."""
+    path = Path(path)
+    temporary = None
     try:
-        os.replace(temporary, path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".record-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+        if replace:
+            if expected is not None:
+                require(fingerprint(path) == expected, f"File changed before update: {path.name}")
+            os.replace(temporary, path)
+        elif os.name == "nt":
+            # Windows rename refuses an existing destination.
+            os.rename(temporary, path)
+        else:
+            # POSIX rename replaces existing files. Link only to an unused name.
+            os.link(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+
+
+def _atomic_json(path, value, *, replace=False, expected=None):
+    publish_bytes(path, json_bytes(value), replace=replace, expected=expected)
+
+
+def _command(value):
+    require(isinstance(value, list) and value and all(isinstance(x, str) for x in value) and value[0].strip(),
+            "Command must be a nonempty argument list")
+
+
+def _run_time(record, field):
+    value = record.get(field)
+    require(isinstance(value, str), f"Missing run time: {field}")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(f"Invalid run time: {field}") from error
+    require(parsed.tzinfo is not None, f"Run time lacks a timezone: {field}")
+    return parsed
+
+
+def _output_paths(root, path, record, refs):
+    """Apply the same restrictions before recording outputs and when reopening a run."""
+    require(not isinstance(refs, (str, bytes)), "Run outputs must be a collection of file references")
+    protected = {path, local(root, record["config_ref"])}
+    protected.update(local(root, ref) for ref in record["source_archive"].values())
+    protected.update(local(root, ref) for ref in record["input_sha256"])
+    seen = set()
+    for ref in refs:
+        output = local(root, ref)
+        require(output.is_relative_to(path.parent) and output not in protected,
+                "Result must be a new output inside this run, not configuration/source/record or input")
+        info = output.stat()
+        identity = (info.st_dev, info.st_ino) if info.st_ino else output
+        require(identity not in seen, f"Duplicate output file: {ref}")
+        if info.st_nlink > 1:
+            require(not any(output.samefile(other) for other in protected), f"Output aliases an input or record: {ref}")
+        seen.add(identity)
+        yield ref, output
 
 
 def _check_formal_requirements(root, plan, saved):
@@ -187,7 +424,7 @@ def _check_formal_requirements(root, plan, saved):
 
         criteria = {}
         for ref in plan["review"].get("criteria_refs", []):
-            value = json.loads(local(root, ref).read_text(encoding="utf-8-sig"))
+            value = parse_json(local(root, ref).read_text(encoding="utf-8-sig"))
             rows = required_targets(value["targets"] if isinstance(value, dict) else value)
             if rows:
                 criteria[ref] = rows
@@ -196,6 +433,29 @@ def _check_formal_requirements(root, plan, saved):
                 "Required comparison targets differ from the captured standards before formal simulation")
     if saved.get("requirement_sources"):
         checked_files(root, saved["requirement_sources"], "captured requirement sources")
+    if saved.get("dataset_files"):
+        checked_files(root, saved["dataset_files"], "observations registered before simulation")
+    if saved.get("datasets"):
+        current_data = plan["review"].get("datasets")
+        require(isinstance(current_data, list) and all(isinstance(row, dict) for row in current_data),
+                "Missing original observation assignments")
+        registry = {row.get("id"): row for row in current_data}
+        require(len(registry) == len(current_data), "Duplicate observation assignments")
+        for row in saved["datasets"]:
+            key = row["id"]
+            require(key in registry, f"Missing registered dataset: {key}")
+            if row.get("available") is not True:
+                continue
+            for field in ("source_id", "source_ref", "files", "kind", "observation_ids", "role",
+                          "used_for_selection", "comparable", "conditions", "available"):
+                require(same_structure(row.get(field), registry[key].get(field)),
+                        f"Data source or role changed before formal simulation: {key}.{field}")
+    for field in ("model_components", "independent_goal", "independent_evidence", "simulation_budget"):
+        default = {"model_components": ["baseline"], "independent_goal": "require_support",
+                   "independent_evidence": "biological"}.get(field)
+        if field in saved["scope"]:
+            require(same_structure(plan["review"].get(field, default), saved["scope"][field]),
+                    f"Original simulation scope changed: {field}")
 
 
 def check_captured_design(plan, saved, full_model):
@@ -203,26 +463,27 @@ def check_captured_design(plan, saved, full_model):
     current = plan.get("review", {}).get("study_design")
     if "task_schema_version" not in saved and plan.get("schema_version") != 2 and current is None:
         return
-    require(saved.get("task_schema_version") == plan.get("schema_version"), "研究设计版本已改变，请按新一轮设计登记")
+    require(same_structure(saved.get("task_schema_version"), plan.get("schema_version")), "研究设计版本已改变，请按新一轮设计登记")
     if not full_model and saved.get("study_design_status") != "ready":
         return
     original = saved.get("study_design")
     message = "已登记的科学选模、比较或科学提问与原设计不符，请核实变更依据，并在正式运行前保存本轮设计记录"
     require(saved.get("study_design_status") == "ready" and isinstance(original, dict) and isinstance(current, dict), message)
-    require({k: v for k, v in current.items() if k != "decisions"} ==
-            {k: v for k, v in original.items() if k != "decisions"}, message)
+    require(same_structure({k: v for k, v in current.items() if k != "decisions"},
+                           {k: v for k, v in original.items() if k != "decisions"}), message)
     before = original.get("decisions", [])
     after = current.get("decisions")
     require(isinstance(after, list) and len(after) == len(before) and all(isinstance(r, dict) for r in after), message)
     by_id = {r.get("id"): r for r in after}
+    require(len(by_id) == len(after), message)
     for row in before:
         updated = by_id.get(row["id"])
         require(isinstance(updated, dict), message)
         if row.get("answer") and row.get("source_ref"):
-            require(updated == row, message)
+            require(same_structure(updated, row), message)
         else:
-            require({k: v for k, v in row.items() if k not in {"answer", "source_ref"}} ==
-                    {k: v for k, v in updated.items() if k not in {"answer", "source_ref"}}, message)
+            require(same_structure({k: v for k, v in row.items() if k not in {"answer", "source_ref"}},
+                                   {k: v for k, v in updated.items() if k not in {"answer", "source_ref"}}), message)
 
 
 def _pre_run_review(root, model_version, stage):
@@ -234,8 +495,11 @@ def _pre_run_review(root, model_version, stage):
     plan_path = root / "docs/task_plan.json"
     if not plan_path.is_file():
         return None
+    plan_path = local(root, "docs/task_plan.json")
     plan_digest = fingerprint(plan_path)
     plan = read(plan_path)
+    if "schema_version" in plan:
+        require(type(plan["schema_version"]) is int and plan["schema_version"] in (1, 2), "Unsupported plan schema")
     if plan.get("schema_version") == 2:
         require(plan.get("review_contract") == "zm-neuron-review/2", "新版计划须保留研究复核约定")
     if plan.get("review_contract") != "zm-neuron-review/2":
@@ -268,6 +532,9 @@ def _pre_run_review(root, model_version, stage):
     captured = datetime.fromisoformat(saved["captured_at_utc"])
     require(captured.tzinfo is not None and captured <= datetime.now(timezone.utc),
             "Requirements capture must precede computation")
+    if stage == "simulation":
+        require(same_structure(saved.get("scope", {}).get("simulation_budget"), review.get("simulation_budget")),
+                "Original simulation scope changed: simulation_budget")
     if stage == "simulation" and (full_model or saved.get("scope", {}).get("full_model") or "final_plan" in saved):
         _check_formal_requirements(root, plan, saved)
     context = dict(plan_ref="docs/task_plan.json", plan_id=plan["plan_id"],
@@ -285,6 +552,78 @@ def _pre_run_review(root, model_version, stage):
     require(fingerprint(plan_path) == plan_digest and fingerprint(capture) == review["baseline_sha256"],
             "Plan or captured requirements changed before computation")
     return context
+
+
+def counts_calls(unit):
+    """Only explicit call counts can be compared with the number of run records."""
+    return isinstance(unit, str) and " ".join(unit.split()).casefold() in {
+        "simulator calls", "simulator call", "simulation calls", "simulation call", "仿真次数", "模拟次数", "仿真调用次数", "模拟调用次数"}
+
+
+def round_records(root, digest):
+    """Find runs bound to this exact capture, including attempts omitted from a summary."""
+    records = {}
+    for path in root.rglob("run.json"):
+        try:
+            if not path.resolve().is_relative_to(root):
+                continue
+            run = read(path)
+        except (ValueError, OSError):
+            continue  # A different project's legacy record does not consume this allowance.
+        context = run.get("review_context") or {}
+        binding = run.get("round_followup") or {}
+        if not (isinstance(context, dict) and context.get("requirements_sha256") == digest
+                or isinstance(binding, dict) and binding.get("baseline_sha256") == digest):
+            continue
+        key = run.get("run_id")
+        require(isinstance(key, str) and key.strip() and key not in records,
+                f"Missing or duplicate run identity for this round: {path.relative_to(root)}")
+        records[key] = (path.relative_to(root).as_posix(), run)
+    return records
+
+
+def remaining_calls(saved, records):
+    allowance = saved.get("scope", {}).get("simulation_budget")
+    if not allowance or not counts_calls(allowance["unit"]):
+        return None
+    previous = saved.get("previous_analysis") or {}
+    spent = previous.get("consumed", 0)
+    require(not previous.get("unit") or counts_calls(previous["unit"]), "Incomparable previous budget unit")
+    limit = allowance.get("limit")
+    require(type(limit) is int and limit >= 0 and type(spent) is int and spent >= 0, "Invalid simulation budget")
+    return limit - spent - sum(run.get("stage") == "simulation" for _, run in records.values())
+
+
+@contextmanager
+def _simulation_admission(root, context):
+    """Serialize only the short interval between counting and saving a reservation."""
+    if not context:
+        yield
+        return
+    capture = local(root, context["requirements_ref"])
+    saved = read(capture)
+    if remaining_calls(saved, {}) is None:
+        yield
+        return
+    digest = context["requirements_sha256"]
+    lock = root / f".simulation-{digest}.lock"
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            handle = lock.open("x", encoding="utf-8")
+            break
+        except FileExistsError:
+            require(time.monotonic() < deadline, f"Simulation budget is being updated; check {lock.name}")
+            time.sleep(0.025)
+    try:
+        with handle:
+            handle.write(str(os.getpid()))
+        require(fingerprint(capture) == digest and fingerprint(local(root, context["plan_ref"])) == context["plan_sha256"],
+                "Plan or captured requirements changed before computation")
+        require(remaining_calls(saved, round_records(root, digest)) > 0, "Simulation budget exhausted")
+        yield
+    finally:
+        lock.unlink()
 
 
 def begin_run(root, output, *, config, stage, model_version, code_refs,
@@ -306,68 +645,71 @@ def begin_run(root, output, *, config, stage, model_version, code_refs,
     require(isinstance(config, dict), "Resolved configuration must be an object")
     json.dumps(config, allow_nan=False)
     require(all(isinstance(x, str) and x.strip() for x in (stage, model_version)), "Missing stage or model version")
-    require(isinstance(command, list) and command and all(isinstance(x, str) for x in command), "Command must be a nonempty argument list")
+    _command(command)
     require(isinstance(environment, dict) and bool(environment), "Record actual runtime dependency versions")
     json.dumps(environment, allow_nan=False)
     actual_cwd = Path.cwd() if working_directory is None else Path(working_directory).resolve()
     require(actual_cwd.is_dir(), "Actual working directory does not exist")
-    sources = {_relative(root, local(root, ref)): local(root, ref).read_bytes() for ref in code_refs}
+    sources = {path.relative_to(root).as_posix(): path.read_bytes() for path in (local(root, ref) for ref in code_refs)}
     require(bool(sources), "Record the actual source files, including local dependencies")
-    inputs = {_relative(root, local(root, ref)): fingerprint(local(root, ref)) for ref in input_refs}
+    inputs = {path.relative_to(root).as_posix(): fingerprint(path) for path in (local(root, ref) for ref in input_refs)}
     parent_info = []
     for reference in parents:
         record = verify_run(root, reference)
-        parent_info.append(dict(record=_relative(root, local(root, reference)), run_id=record["run_id"],
-                                sha256=fingerprint(local(root, reference))))
+        parent_path = local(root, reference)
+        parent_info.append(dict(record=parent_path.relative_to(root).as_posix(), run_id=record["run_id"],
+                                sha256=fingerprint(parent_path)))
     require(len({p["run_id"] for p in parent_info}) == len(parent_info), "Duplicate parent run identity")
     review_context = _pre_run_review(root, model_version, stage)
     requested = os.environ.get(FOLLOWUP_REQUEST)
     if requested:
-        slot = json.loads(requested)
+        slot = parse_json(requested)
         require(Path(slot["project"]) == root and fingerprint(local(root, slot["baseline_ref"])) == slot["baseline_sha256"]
                 and (review_context is None or review_context["requirements_sha256"] == slot["baseline_sha256"])
                 and model_version == slot["model_version"] and stage in slot["stages"]
                 and (destination / "run.json") == (root / slot["run_ref"]).resolve(),
                 "Actual project, output, stage or preparation differs from the requested follow-up")
         check_run_parameters(config, slot["parameters"])
-    destination.mkdir(parents=True, exist_ok=False)
-    config_path = destination / "resolved_config.json"
-    _atomic_json(config_path, config)
-    archives = {}
-    hashes = {reference: hashlib.sha256(payload).hexdigest() for reference, payload in sources.items()}
-    bundle_id = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    archive_base = destination / "source" if source_store is None else (root / source_store / bundle_id).resolve()
-    require(archive_base.is_relative_to(root) and archive_base != root, "Invalid source store")
-    for reference, payload in sources.items():
-        archived = (archive_base / reference).resolve()
-        require(archived.is_relative_to(archive_base) and archived.is_relative_to(root), "Source archive outside project")
-        archived.parent.mkdir(parents=True, exist_ok=True)
-        if archived.exists():
-            require(archived.is_file() and archived.read_bytes() == payload, "Stored source version was altered")
-        else:
-            # Equal bundles may be archived by separate workers. Publish whole
-            # files atomically so another run cannot read a half-written source.
-            with tempfile.NamedTemporaryFile(dir=archived.parent, prefix=".source-", suffix=".tmp", delete=False) as handle:
-                temporary = Path(handle.name)
-                handle.write(payload)
-            try:
-                os.replace(temporary, archived)
-            finally:
-                temporary.unlink(missing_ok=True)
-        archives[reference] = _relative(root, archived)
-    record = dict(record_schema=RUN_SCHEMA, run_id=uuid.uuid4().hex, status="partial", stage=stage,
-                  model_version=model_version, started_at_utc=datetime.now(timezone.utc).isoformat(),
-                  command=command, working_directory=str(actual_cwd), environment=environment,
-                  config_ref=_relative(root, config_path), config_sha256=fingerprint(config_path),
-                  code_sha256=hashes, source_archive=archives, input_sha256=inputs,
-                  parents=parent_info, output_sha256={})
-    if review_context is not None:
-        record["review_context"] = review_context
-    if requested:
-        record["round_followup"] = {k: slot[k] for k in ("baseline_sha256", "previous_analysis_sha256", "batch_index")}
-    path = destination / "run.json"
-    _atomic_json(path, record)
-    return _relative(root, path)
+    with _simulation_admission(root, review_context if stage == "simulation" else None):
+        archives = {}
+        hashes = {reference: hashlib.sha256(payload).hexdigest() for reference, payload in sources.items()}
+        bundle_id = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        archive_base = destination / "source" if source_store is None else (root / source_store / bundle_id).resolve()
+        require(archive_base.is_relative_to(root) and archive_base != root, "Invalid source store")
+        require(source_store is None or not archive_base.is_relative_to(destination), "Shared source store overlaps run directory")
+        if source_store is None:
+            destination.mkdir(parents=True, exist_ok=False)
+        for reference, payload in sources.items():
+            archived = (archive_base / reference).resolve()
+            require(archived.is_relative_to(archive_base) and archived.is_relative_to(root), "Source archive outside project")
+            archived.parent.mkdir(parents=True, exist_ok=True)
+            if archived.exists():
+                require(archived.is_file() and archived.read_bytes() == payload, "Stored source version was altered")
+            else:
+                # Equal bundles may be archived by separate workers. Publish whole
+                # files atomically so another run cannot read a half-written source.
+                try:
+                    publish_bytes(archived, payload)
+                except FileExistsError:
+                    require(archived.is_file() and archived.read_bytes() == payload, "Stored source version was altered")
+            archives[reference] = _relative(root, archived)
+        if source_store is not None:
+            destination.mkdir(parents=True, exist_ok=False)
+        config_path = destination / "resolved_config.json"
+        _atomic_json(config_path, config)
+        record = dict(record_schema=RUN_SCHEMA, run_id=uuid.uuid4().hex, status="partial", stage=stage,
+                      model_version=model_version, started_at_utc=datetime.now(timezone.utc).isoformat(),
+                      command=command, working_directory=str(actual_cwd), environment=environment,
+                      config_ref=_relative(root, config_path), config_sha256=fingerprint(config_path),
+                      code_sha256=hashes, source_archive=archives, input_sha256=inputs,
+                      parents=parent_info, output_sha256={})
+        if review_context is not None:
+            record["review_context"] = review_context
+        if requested:
+            record["round_followup"] = {k: slot[k] for k in ("baseline_sha256", "previous_analysis_sha256", "batch_index")}
+        path = destination / "run.json"
+        _atomic_json(path, record)
+        return _relative(root, path)
 
 
 def verify_run(root, reference, *, require_completed=True, check_current_code=False, _seen=None):
@@ -385,6 +727,8 @@ def verify_run(root, reference, *, require_completed=True, check_current_code=Fa
     require(record.get("record_schema") == RUN_SCHEMA, "Run lacks resolved provenance contract")
     for field in ("run_id", "stage", "model_version", "started_at_utc", "working_directory"):
         require(isinstance(record.get(field), str) and record[field].strip(), f"Missing run {field}")
+    started = _run_time(record, "started_at_utc")
+    require(started <= datetime.now(timezone.utc), "Run start is in the future")
     if "review_context" in record:
         context = record["review_context"]
         require(isinstance(context, dict) and context.get("model_version") == record["model_version"],
@@ -393,16 +737,16 @@ def verify_run(root, reference, *, require_completed=True, check_current_code=Fa
         require(fingerprint(capture) == context.get("requirements_sha256"), "Run requirements changed after computation")
         saved = read(capture)
         require(saved.get("plan_id") == context.get("plan_id"), "Run preparation uses another task")
-        captured = datetime.fromisoformat(saved["captured_at_utc"])
-        started = datetime.fromisoformat(record["started_at_utc"])
-        require(captured.tzinfo is not None and started.tzinfo is not None and captured <= started,
+        captured = _run_time(saved, "captured_at_utc")
+        require(captured <= started,
                 "Requirements were captured after computation; do not claim a prior review")
     require(record.get("status") in ("partial", "failed", "completed"), "Invalid run status")
     if require_completed:
         require(record["status"] == "completed", f"Unfinished parent/run: {reference}")
-    require(isinstance(record.get("command"), list) and bool(record["command"]), "Missing actual command")
+    _command(record.get("command"))
     require(isinstance(record.get("environment"), dict) and bool(record["environment"]), "Missing runtime environment")
     config = local(root, record.get("config_ref"))
+    require(config.parent == path.parent and config != path, "Resolved configuration is outside its run")
     require(fingerprint(config) == record.get("config_sha256"), "Resolved configuration changed")
     json.dumps(read(config), allow_nan=False)
     codes, archives = record.get("code_sha256"), record.get("source_archive")
@@ -424,34 +768,43 @@ def verify_run(root, reference, *, require_completed=True, check_current_code=Fa
         parent_path = local(root, parent.get("record"))
         require(fingerprint(parent_path) == parent.get("sha256"), "Parent record changed")
         prior = verify_run(root, parent["record"], _seen=seen)
-        require(prior["run_id"] == parent.get("run_id") and prior["run_id"] not in parent_ids,
+        require(prior["run_id"] == parent.get("run_id") and prior["run_id"] not in parent_ids
+                and prior["run_id"] != record["run_id"],
                 "Parent identity mismatch or duplicate")
+        require(_run_time(prior, "completed_at_utc") <= started, "Run started before its parent finished")
         parent_ids.add(prior["run_id"])
     if record["status"] == "completed":
-        require(isinstance(record.get("completed_at_utc"), str), "Missing completion time")
-        checked_files(root, record.get("output_sha256"), "completed run outputs")
+        require(started <= _run_time(record, "completed_at_utc") <= datetime.now(timezone.utc),
+                "Completion time is before the run started or in the future")
+        outputs = record.get("output_sha256")
+        require(isinstance(outputs, dict) and outputs, "Missing completed run outputs")
+        for ref, output in _output_paths(root, path, record, outputs):
+            require(fingerprint(output) == outputs[ref], f"Changed artifact in completed run outputs: {ref}; rerun the affected check")
     return record
 
 
 def finish_run(root, reference, output_refs):
     """Finalize only after actual computation/checks succeed; never replace a completed run."""
     path = local(root, reference)
-    record = read(path)
-    require(record.get("status") == "partial", "Run is not pending; preserve the completed/failed record")
-    verify_run(root, reference, require_completed=False, check_current_code=True)
-    outputs = {}
-    protected = {path, local(root, record["config_ref"])}
-    protected.update(local(root, ref) for ref in record["source_archive"].values())
-    for ref in output_refs:
-        output = local(root, ref)
-        require(output.is_relative_to(path.parent) and output not in protected,
-                "Result must be a new output inside this run, not configuration/source/record")
-        outputs[_relative(root, output)] = fingerprint(output)
-    require(bool(outputs), "Cannot complete a run without actual outputs")
-    record.update(status="completed", output_sha256=outputs,
-                  completed_at_utc=datetime.now(timezone.utc).isoformat())
-    _atomic_json(path, record)
-    return record
+    lock = path.with_name("." + path.name + ".finishing")
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError("Run finalization already in progress; check the active writer before retrying") from error
+    try:
+        original = fingerprint(path)
+        record = verify_run(root, reference, require_completed=False, check_current_code=True)
+        require(record.get("status") == "partial", "Run is not pending; preserve the completed/failed record")
+        outputs = {_relative(root, output): fingerprint(output)
+                   for _, output in _output_paths(root, path, record, output_refs)}
+        require(bool(outputs), "Cannot complete a run without actual outputs")
+        record.update(status="completed", output_sha256=outputs,
+                      completed_at_utc=datetime.now(timezone.utc).isoformat())
+        require(fingerprint(path) == original, "Run record changed during finalization")
+        _atomic_json(path, record, replace=True, expected=original)
+        return record
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def metric_passes(metric):
@@ -459,6 +812,7 @@ def metric_passes(metric):
     for field in ("name", "unit"):
         require(isinstance(metric.get(field), str) and metric[field].strip(), f"Missing metric {field}")
     actual = metric.get("actual")
+    require(not ("bounds" in metric and "expected" in metric), "Conflicting check metric criteria")
     if "bounds" in metric:
         bounds = metric["bounds"]
         require(isinstance(bounds, list) and len(bounds) == 2 and all(finite(x) for x in bounds)
@@ -584,7 +938,9 @@ def _module_output_value(path, source):
         values = chain([first], values)
         if operation == "zero_fraction":
             return statistics.mean(v == 0 for v in values)
-        return {"mean": statistics.mean, "sum": sum, "median": statistics.median, "min": min, "max": max}[operation](values)
+        result = {"mean": statistics.mean, "sum": math.fsum, "median": statistics.median, "min": min, "max": max}[operation](values)
+        require(finite(result), f"模块统计量超出数值范围：{column}")
+        return result
 
 
 def _recompute_module_metrics(root, record, run, data, observed):
@@ -664,20 +1020,42 @@ def verify_check(root, reference, *, module_id=None, step_id=None, model_version
     require(run.get("run_id") == record["run_id"], f"Check/run identifier mismatch: {reference}")
     require(run.get("status") == "completed", f"Check uses unfinished run: {reference}")
     if "record_schema" in run:
-        verify_run(root, record["run_ref"])
+        run = verify_run(root, record["run_ref"])
+        require(run["model_version"] == record["model_version"] and run["run_id"] == record["run_id"],
+                f"Check and execution identify different model versions or runs: {reference}")
     code = checked_files(root, record.get("code_sha256"), "check source files")
     data = checked_files(root, record.get("data_sha256"), "check result files")
     config = local(root, record.get("config_ref"))
     require(fingerprint(config) == record.get("config_sha256"), f"Changed check configuration: {reference}")
     if config_path is not None:
-        require(fingerprint(local(root, str(config_path))) == record["config_sha256"],
+        current_config = local(root, str(config_path))
+        require(fingerprint(current_config) == record["config_sha256"] or
+                (run.get("record_schema") == RUN_SCHEMA and same_structure(read(current_config), read(config))),
                 f"Check configuration differs from current task: {reference}")
     require(all(local(root, ref) in code for ref in code_refs), f"Check omits declared source files: {reference}")
     require(all(local(root, ref) in data for ref in result_refs), f"Check omits declared result files: {reference}")
     metrics = record.get("metrics")
     require(isinstance(metrics, list) and bool(metrics), f"Missing actual check metrics: {reference}")
+    seen_metrics = set()
     for metric in metrics:
         require(metric_passes(metric), f"Recorded metric failed: {metric.get('name') if isinstance(metric, dict) else metric}")
+        require(metric["name"] not in seen_metrics, f"Duplicate metric name in {reference}: {metric['name']}")
+        seen_metrics.add(metric["name"])
     if run.get("record_schema") == RUN_SCHEMA:
         _recompute_module_metrics(root, record, run, data, observed_module_metrics)
+        # A check may also include auxiliary scripts and derived tables. At
+        # least one executed source and actual output must link it to this run.
+        require(any(local(root, ref) in data for ref in run["output_sha256"]),
+                f"Check has no measured output from its run: {reference}")
+        source_checks = {local(root, ref): digest for ref, digest in record["code_sha256"].items()}
+        executed = {(root / ref).resolve(): digest for ref, digest in run["code_sha256"].items()}
+        common = executed.keys() & source_checks.keys()
+        require(common and all(source_checks[k] == executed[k] for k in common),
+                f"Check has no matching executed source or uses a changed source: {reference}")
+        candidates = [run["config_ref"]]
+        if run["stage"] == "analysis":
+            candidates.extend(read(local(root, parent["record"]))["config_ref"] for parent in run["parents"])
+        config_data = read(config)
+        require(any(same_structure(config_data, read(local(root, ref))) for ref in candidates),
+                f"Check configuration differs from the executed configuration: {reference}")
     return record

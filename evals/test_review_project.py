@@ -23,6 +23,67 @@ from check_records import fingerprint, verify_run
 
 
 class CompletionReviewChecks(unittest.TestCase):
+    def test_legacy_resume_reads_runs_without_certifying_missing_history(self):
+        plan_file = self.root / "docs/task_plan.json"
+        plan_file.unlink()
+        (self.root / "docs/review_start.json").unlink()
+        result = self.check("resume")
+        self.assertEqual(result["status"], "legacy_not_reviewed", result["issues"])
+        self.assertEqual(result["checks"]["existing_runs"]["completed"], 1)
+        self.assertFalse(result["ready_to_send"])
+        self.assertFalse(plan_file.exists())
+        self.assertEqual(self.check("delivery")["status"], "failed")
+        self.change("results/run/run.json", lambda row: row.update(review_context={"plan_id": "lost"}))
+        self.assertEqual(self.check("resume")["status"], "failed")
+
+    def test_capture_arguments_checked_before_creating_any_document(self):
+        from contextlib import redirect_stdout
+        path = self.root / "docs/task_plan.json"
+        target = self.root / "docs/review_start.json"
+        target.unlink()
+        self.change("docs/task_plan.json", lambda row: row["review"].pop("baseline_sha256"))
+        original = path.read_bytes()
+        for flags in (["--response-file", "docs/other.md"], ["--response-output", "docs/new.md"],
+                      ["--output", "docs/task_plan.json"], ["--output", "docs/review_start.json"],
+                      ["--output", "../elsewhere.json"]):
+            with self.subTest(flags=flags), redirect_stdout(io.StringIO()):
+                self.assertEqual(review_project.main(["--project", str(self.root), "--skill", str(self.skill),
+                                                      "--capture", *flags]), 1)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(target.exists())
+
+    def test_malformed_plan_and_result_do_not_raise_or_offer_delivery(self):
+        original = fixture.read(self.root, "docs/task_plan.json")
+        for change in (dict(review=[]), dict(schema_version=True), dict(schema_version=1.0),
+                       dict(review=dict(original["review"], model_components=[]))):
+            with self.subTest(change=change):
+                fixture.dump(self.root, "docs/task_plan.json", dict(original, **change))
+                result = self.check()
+                self.assertEqual(result["status"], "failed")
+                self.assertFalse(result["ready_to_send"])
+        fixture.dump(self.root, "docs/task_plan.json", original)
+        self.analysis(lambda data: data["comparisons"][0].update(historical="false"))
+        self.assertEqual(self.check()["status"], "failed")
+
+    def test_same_source_copy_is_detected_before_independent_claim(self):
+        primary = self.root / "data/reference.csv"
+        duplicate = self.root / "data/renamed.csv"
+        duplicate.write_bytes(primary.read_bytes())
+        left = dict(id="A", source_id="study", kind="biological", source_ref="data/reference.csv")
+        right = dict(id="B", source_id="other", kind="biological", source_ref="data/renamed.csv")
+        self.assertTrue(review_project._observation_overlap(self.root, left, right))
+        duplicate.write_text("cell,rate_hz\nB,3\n", encoding="utf-8")
+        right.update(source_id=" study ", observation_ids=[" 01 "])
+        left.update(observation_ids=["01"])
+        self.assertTrue(review_project._observation_overlap(self.root, left, right))
+        right.update(observation_ids=["02"])
+        self.assertFalse(review_project._observation_overlap(self.root, left, right))
+
+    def test_scope_is_not_retained_when_a_number_becomes_a_flag(self):
+        original = {"selectors": {"response": {"where": {"phase": 1}}}}
+        modified = {"selectors": {"response": {"where": {"phase": True}}}}
+        self.assertFalse(review_project._retains_definition(original, modified))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="zm_review_test_")
         self.addCleanup(self.temp.cleanup)
@@ -328,7 +389,7 @@ class CompletionReviewChecks(unittest.TestCase):
         root, plan, analysis = self.fixed_model_study("missing_observation")
         trial = analysis["completion_review"]["comparisons"][0]
         measured = case.read(root, trial["measurements_ref"])
-        measured["measurements"]["silent"]["status"] = "missing"
+        measured["measurements"]["silent"].update(status="missing", value=None)
         case.dump(root, trial["measurements_ref"], measured)
         score = calibration.score_targets(case.read(root, case.TARGETS)["targets"], measured["measurements"],
                 candidate_id=trial["candidate_id"], config=case.read(root, trial["config_ref"]), data_role="calibration")
@@ -441,7 +502,8 @@ class CompletionReviewChecks(unittest.TestCase):
 
     def test_negative_with_missing_observations_cannot_finish(self):
         self.other(modern=True, evaluation="fail", independent_goal="test_prediction")
-        self.change("analysis/output/evaluation_measurements.json", lambda d: d["measurements"]["eval_mean"].update(status="missing"))
+        self.change("analysis/output/evaluation_measurements.json",
+                    lambda d: d["measurements"]["eval_mean"].update(status="missing", value=None))
         self.recompute_score("evaluation")
         self.failed("Missing measurements or invalid runs", "transition")
 
@@ -458,6 +520,34 @@ class CompletionReviewChecks(unittest.TestCase):
             operation="difference", left=dict(csv_ref=rates, column="rate_hz", operation="mean"),
             right=dict(csv_ref=rates, column="rate_hz", operation="mean"))))
         self.failed("disagrees with recomputation from its underlying observations")
+
+    def test_consistent_report_and_response_cannot_both_change_the_recorded_unit(self):
+        self.other(modern=True)
+        def wrong_unit(completion):
+            delivery = completion["delivery"]
+            claim = delivery["claims"][0]
+            before = claim["text"]
+            after = before.replace(" Hz", " kHz")
+            self.assertNotEqual(before, after)
+            claim.update(unit="kHz", text=after)
+            delivery["response_text"] = delivery["response_text"].replace(before, after)
+            for part in delivery["parts"]:
+                for field in ("response_excerpt", "report_excerpt"):
+                    part[field] = part[field].replace(before, after)
+            for ref in ("docs/results.md", "docs/response.md"):
+                path = self.root / ref
+                path.write_text(path.read_text(encoding="utf-8").replace(before, after), encoding="utf-8")
+        self.analysis(wrong_unit)
+        report = self.failed("actual column unit 'Hz'")
+        self.assertFalse(report["ready_to_send"])
+
+    def test_a_renamed_simulated_csv_is_not_a_biological_observation(self):
+        self.other(modern=True, evaluation="pass")
+        duplicate = self.root / "data/experiment.csv"
+        duplicate.write_bytes((self.root / "results/run/rates.csv").read_bytes())
+        self.change("docs/task_plan.json", lambda p: p["review"]["datasets"][1].update(
+            source_ref="data/experiment.csv", kind="biological"))
+        self.failed("Simulation repeats cannot supply independent biological observations")
 
     def test_direct_delivery_cannot_bypass_implementation_checks(self):
         self.other(modern=True)
@@ -615,6 +705,15 @@ class CompletionReviewChecks(unittest.TestCase):
     def test_cumulative_cost_includes_the_executed_simulation(self):
         self.analysis(lambda c: c["budget"].update(consumed=0))
         self.failed("omits recorded simulation calls")
+
+    def test_undisclosed_attempt_still_counts_against_a_finite_allowance(self):
+        self.other(modern=True, evaluation="pass", independent_goal="test_prediction", budget_limit=2)
+        subprocess.run([sys.executable, "-B", "model/run.py", "results/extra", "model/config.json"],
+                       cwd=self.root, capture_output=True, check=True)
+        self.failed("omits recorded simulation calls", "transition")
+        self.analysis(lambda c: c["budget"].update(round_consumed=2, consumed=2, run_refs=["results/extra/run.json"]))
+        result = self.check("transition")
+        self.assertEqual(result["status"], "passed", result["issues"])
 
     def test_scoped_research_delivery_does_not_invent_simulation(self):
         root = self.home / "research_only"

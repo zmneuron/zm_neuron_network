@@ -1,5 +1,5 @@
 {
-  "executed_utc": "2026-11-25T16:49:39.442823+00:00",
+  "executed_utc": "2026-12-15T08:32:18.969564+00:00",
   "command": [
     "python",
     "-B",
@@ -7,19 +7,19 @@
     "utf8",
     "evals/test_check_model.py",
     "--report",
-    "<local_path>/parameters-new.json"
+    "../../results/verified-check.json"
   ],
-  "working_directory": "<local_path>/zm_neuron_network",
+  "working_directory": "<skill_dir>",
   "python": "3.13.5",
-  "checker_sha256": "8b3ace25fed0fc0679b9deafb51c1efccce3b2e87136a997be105531b3953952",
-  "test_runner_sha256": "5c3645350958a8d75b956da104c9443f9433801a89b3b088de5b7ca5046ed6de",
+  "checker_sha256": "61accbb29c140f288fedecdf46afd16a31b576506a4d9aa43dac3efdf169a7d6",
+  "test_runner_sha256": "8dc41dd19efceeb0417d098bc457d03a829e487dc9f2bff5cdf5547cea6c9bc0",
   "parameter_template_sha256": "2f8ea8165cc8bde0c1e82d789c38c129c773463e320b290a8c63ee136602076d",
   "dependencies_sha256": {
-    "scripts/check_records.py": "80103657129cd6a45f39cd432f58b6eecee5560e1814cc9d09fde7d170b32049"
+    "scripts/check_records.py": "d94088981dde06d61bc1b079a79ab64cf8e9fd69915e79b4d2937c85b67a89e1"
   },
   "scope": "Synthetic checks of parameter mapping, exported network and CLI; not biological or independent agent evaluation",
   "status": "passed",
-  "tests_run": 26,
+  "tests_run": 34,
   "cases": [
     {
       "case": "test_actual_weight_and_negative_delay",
@@ -31,6 +31,14 @@
     },
     {
       "case": "test_cli_read_only_and_nonzero_failure",
+      "status": "passed"
+    },
+    {
+      "case": "test_config_duplicate_keys_and_invalid_json_pointers_fail",
+      "status": "passed"
+    },
+    {
+      "case": "test_declared_network_counts_include_missing_projections_and_legitimate_zeros",
       "status": "passed"
     },
     {
@@ -54,11 +62,19 @@
       "status": "passed"
     },
     {
+      "case": "test_explicit_target_unit_and_dimensionless_fallback_on_nested_weights",
+      "status": "passed"
+    },
+    {
       "case": "test_export_units_are_converted_using_parameter_units",
       "status": "passed"
     },
     {
       "case": "test_generated_25_cell_spatial_network",
+      "status": "passed"
+    },
+    {
+      "case": "test_indexed_bounds_inherit_the_explicit_unit",
       "status": "passed"
     },
     {
@@ -75,6 +91,10 @@
     },
     {
       "case": "test_missing_code_reference_is_rejected",
+      "status": "passed"
+    },
+    {
+      "case": "test_nested_empty_and_conflicting_array_mappings_cannot_pass",
       "status": "passed"
     },
     {
@@ -95,6 +115,10 @@
     },
     {
       "case": "test_probability_range_is_checked_even_when_mapping_agrees",
+      "status": "passed"
+    },
+    {
+      "case": "test_project_files_and_optional_report_cannot_escape",
       "status": "passed"
     },
     {
@@ -119,6 +143,14 @@
     },
     {
       "case": "test_unmapped_numeric_parameter_is_reported",
+      "status": "passed"
+    },
+    {
+      "case": "test_unrepresentable_conversions_are_not_zeros_or_infinities",
+      "status": "passed"
+    },
+    {
+      "case": "test_unsupported_explicit_units_must_still_agree",
       "status": "passed"
     },
     {

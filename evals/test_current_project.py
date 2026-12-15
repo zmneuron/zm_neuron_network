@@ -83,6 +83,37 @@ class CurrentModelChecks(unittest.TestCase):
         self.assertEqual(result["bound_parameter_ids"], ["P-E", "P-I"])
         self.assertEqual(before, {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
 
+    def test_negative_sign_and_unit_prefix_cannot_be_dropped_in_method(self):
+        for wrong in ("−52 pA", "52 kpA", "52 pA/s"):
+            with self.subTest(wrong=wrong):
+                self.write("docs/model_spec.md", self.spec.replace("52 pA", wrong))
+                self.plan["spec_sha256"] = fingerprint(self.root / "docs/model_spec.md")
+                self.plan["current_model"]["parameter_bindings"][0]["spec_excerpt"] = "E background current is " + wrong
+                self.assertEqual(self.check()["status"], "failed")
+
+    def test_boolean_and_integer_decisions_do_not_identify_the_same_plan(self):
+        self.plan["review"]["display_progress"] = True
+        self.write("docs/task_plan.json", self.plan)
+        self.plan["review"]["display_progress"] = 1
+        self.write("docs/also-current.json", self.plan)
+        with self.assertRaises(ValueError):
+            current.resolve_current_plan(self.root, "docs/also-current.json")
+
+    def test_overfull_mapping_row_is_not_a_valid_current_model(self):
+        file = self.root / "docs/parameters.csv"
+        file.write_text(file.read_text(encoding="utf-8").replace("52,pA", "52,pA,mV"), encoding="utf-8")
+        self.assertEqual(self.check()["status"], "failed")
+
+    def test_previous_config_must_be_a_distinct_preserved_file(self):
+        import os
+        alias = self.root / "results/copy.json"
+        try:
+            os.link(self.root / "model/config.json", alias)
+        except OSError as error:
+            self.skipTest(str(error))
+        self.plan["current_model"]["previous_config_ref"] = "results/copy.json"
+        self.assert_issue("preserved different file")
+
     def test_updated_configuration_with_old_binding_fails(self):
         self.write("model/config.json", {"background": {"exc_pA": 78, "inh_pA": 0}})
         self.assert_issue("another value than the adopted configuration")

@@ -64,7 +64,7 @@ def _row(label, entries, action):
         state = "failed"
     elif gaps:
         state = "incomplete"
-    elif not observed or any(v not in {"ready", "passed", "answered", "supported", "not_supported", "satisfied", "not_applicable", "not_required"}
+    elif not observed or any(v not in {"ready", "passed", "completed", "complete", "answered", "supported", "not_supported", "satisfied", "not_applicable", "not_required"}
                              for v in observed.values()):
         state = "not_verified"
     elif all(v in {"not_applicable", "not_required"} for v in observed.values()):
@@ -86,8 +86,9 @@ def summarize(report, structure=None):
         report["structure_status"] = impl["status"]
     if impl.get("status") == "failed":
         report["consistent"] = False
-        if impl.get("incompatible_records"):
-            report["issues"].extend(issue for issue in impl["incompatible_records"] if issue not in report["issues"])
+        if impl.get("incompatible_records") or report.get("final_model_ready"):
+            issues = impl.get("incompatible_records") or impl.get("issues") or ["构建和运行检查失败"]
+            report["issues"].extend(str(issue) for issue in issues if str(issue) not in report["issues"])
             report.update(status="failed", work_state="repair_required", final_model_ready=False, goal_complete=False,
                           ready_to_deliver=False, ready_to_send_final_model=False, ready_to_send=False)
     parts = impl.get("checks", {})
@@ -106,8 +107,23 @@ def summarize(report, structure=None):
                     unresolved_ids=sorted(set(needed) - set(verified)) if needed is not None else None,
                     total=len(needed) if needed is not None else None,
                     verified_fraction=len(verified) / len(needed) if known else None)
-    if report.get("final_model_ready") and (not known or coverage["unresolved_ids"]):
-        report["issues"].append("采用版本尚未逐项核实原定必需要求")
+    axes = report.get("axes", {})
+    required = report.get("scope", {}).get("required_axes", [])
+    expected = {"execution": "completed", "calibration": "satisfied", "independent_evaluation": "supported",
+                "scientific_answer": "answered", "delivery": "complete"}
+    def resolved(axis):
+        state = axes.get(axis, {}).get("status")
+        return state == expected.get(axis) or (axis == "independent_evaluation" and state == "not_supported"
+                and report.get("scope", {}).get("independent_goal") == "test_prediction")
+    if report.get("final_model_ready"):
+        if not known or coverage["unresolved_ids"]:
+            report["issues"].append("采用版本尚未逐项核实原定必需要求")
+        if impl and impl.get("status") != "passed":
+            report["issues"].append("采用版本的构建与执行尚未核实")
+        for name in required:
+            if name not in expected or not resolved(name):
+                report["issues"].append(f"必需检查未满足原目标：{name}")
+    if report.get("final_model_ready") and report["issues"]:
         report.update(status="failed", work_state="repair_required", consistent=False, goal_complete=False,
                       final_model_ready=False, ready_to_deliver=False, ready_to_send_final_model=False, ready_to_send=False)
     # A negative prediction can complete a test. It cannot pass a goal requiring positive support.
@@ -123,8 +139,9 @@ def summarize(report, structure=None):
                                       verified_on_adopted_run=bool(measurements.get(name, {}).get(result["id"])),
                                       mean_error=result.get("value"), unit=result.get("unit"),
                                       interval=result.get("estimate_interval"), **estimate))
-    axes = report.get("axes", {})
     execution = [("current_model", checks.get("current_model") or parts.get("current_model", {}))]
+    if axes.get("execution"):
+        execution.append(("execution", axes["execution"]))
     execution += [(key, parts.get(key, {})) for key in ("elements", "parameters", "run_records", "outputs")]
     empirical = checks.get("empirical_calibration", {})
     calibration = empirical if empirical.get("status") not in {"not_required", "previous_protocol"} else axes.get("calibration", empirical)

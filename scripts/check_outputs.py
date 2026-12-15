@@ -8,7 +8,7 @@ import json
 import math
 from pathlib import Path
 
-from check_records import verify_check, verify_run
+from check_records import RUN_SCHEMA, csv_number, read as read_json, verify_check, verify_run
 
 
 def require(condition, message):
@@ -36,15 +36,6 @@ def local_path(root, value, must_exist=True):
     if must_exist:
         require(path.is_file() and path.stat().st_size > 0, f"Missing or empty file: {value}")
     return path
-
-
-def read_json(path):
-    def invalid(value):
-        raise ValueError(f"Non-finite JSON value: {value}")
-    with path.open(encoding="utf-8-sig") as stream:
-        value = json.load(stream, parse_constant=invalid)
-    require(isinstance(value, dict), f"Expected JSON object: {path}")
-    return value
 
 
 def file_reference(root, value):
@@ -106,7 +97,7 @@ def check_csv(path, item, manual_review):
     seen_keys, seen_groups = set(), set()
     rows = 0
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
+        reader = csv.DictReader(stream, strict=True)
         header = reader.fieldnames or []
         require(len(header) == len(set(header)) and set(header) == set(fields),
                 f"CSV header differs from declared fields: {item['id']}")
@@ -115,7 +106,7 @@ def check_csv(path, item, manual_review):
             require(None not in row and all(v is not None for v in row.values()),
                     f"Malformed CSV row {rows}: {item['id']}")
             if keys:
-                key = tuple(row[name] for name in keys)
+                key = tuple(row[name].strip() for name in keys)
                 require(all(v.strip() for v in key), f"Missing primary key in row {rows}")
                 require(key not in seen_keys, f"Duplicate primary key: {key}")
                 seen_keys.add(key)
@@ -133,7 +124,10 @@ def check_csv(path, item, manual_review):
                     require(is_missing, f"Unexplained missing number: {name}, row {rows}")
                 else:
                     require(not is_missing, f"Numeric value contradicts missing status: {name}, row {rows}")
-                    require(math.isfinite(float(value)), f"Non-finite number: {name}, row {rows}")
+                    try:
+                        csv_number(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{exc} ({item['id']}.{name}, row {rows})") from exc
     if rows == 0:
         require(item.get("kind") == "raw" and item.get("allow_empty") is True, f"Empty data table: {item['id']}")
         nonempty(item.get("empty_reason"), "empty_reason")
@@ -144,6 +138,52 @@ def check_csv(path, item, manual_review):
     else:
         manual_review.append(f"{item['id']}: planned condition/repeat coverage not automatically checked")
     return {"rows": rows, "groups_checked": len(expected), "keys_checked": bool(keys)}
+
+
+def _file_id(path):
+    info = path.stat()
+    return (info.st_dev, info.st_ino) if info.st_ino else path.resolve()
+
+
+def _dataset_files(root, datasets, records):
+    """Resolve actual producers and declared inputs independently of step summaries."""
+    files = {key: local_path(root, item.get("path")) for key, item in datasets.items()}
+    roles, producers = {}, {}
+    outputs, owners = {}, {}
+    for run, record in records.items():
+        if record.get("record_schema") == RUN_SCHEMA and record["status"] == "completed":
+            outputs[run] = {local_path(root, ref) for ref in record["output_sha256"]}
+            for path in outputs[run]:
+                owners.setdefault(_file_id(path), set()).add(run)
+    for key, item in datasets.items():
+        path = files[key]
+        origin = item.get("origin", "model")
+        identity = _file_id(path)
+        require(roles.setdefault(identity, origin) == origin,
+                f"Same file labelled model and external: {item['path']}")
+        if origin == "external":
+            require(identity not in owners,
+                    f"Recorded model output cannot become external evidence: {item['path']}")
+            continue
+        ids = item.get("run_ids")
+        if not isinstance(ids, list) or not ids:
+            continue  # Missing/invalid references are rejected by the caller.
+        produced = owners.get(identity, set())
+        if not produced and not any(run in outputs for run in ids):
+            continue  # Only legacy/unfinished runs, with no known modern output.
+        require(len(produced) == 1 and produced.issubset(ids),
+                f"Dataset needs one declared producing run: {key} ({item['path']})")
+        owner = next(iter(produced))
+        require(path in outputs[owner], f"Use the recorded output path for dataset: {key}")
+        producers[key] = owner
+    for key, owner in producers.items():
+        inputs = {local_path(root, ref) for ref in records[owner]["input_sha256"]}
+        for source in datasets[key].get("input_data_ids", []):
+            if source not in files or producers.get(source) == owner:
+                continue
+            require(files[source] in inputs,
+                    f"Dataset {key} declares an input absent from its run: {datasets[source]['path']}")
+    return files
 
 
 def check_project(project, analysis):
@@ -159,21 +199,23 @@ def check_project(project, analysis):
         require(type(manifest.get("schema_version")) is int and manifest["schema_version"] in (1, 2), "Unsupported schema_version")
         for key in ("analysis_id", "command", "statistical_unit"):
             nonempty(manifest.get(key), key)
-        local_path(root, manifest.get("report"))
+        report_file = local_path(root, manifest.get("report"))
         runs = entries(manifest.get("runs"), "runs", "run_id")
-        run_states = {}
+        run_states, records = {}, {}
         for identity, item in runs.items():
             record = read_json(local_path(root, item.get("record")))
             require(record.get("run_id") == identity, f"Run identifier mismatch: {identity}")
             require(record.get("status") in ("completed", "partial", "failed"), f"Invalid run status: {identity}")
             if "record_schema" in record:
-                verify_run(root, item["record"], require_completed=False)
+                record = verify_run(root, item["record"], require_completed=False)
             else:
                 report["manual_review"].append(f"Legacy run {identity}: resolved configuration and upstream provenance not verified")
             run_states[identity] = record["status"]
+            records[identity] = record
         datasets = entries(manifest.get("datasets"), "datasets")
+        files = _dataset_files(root, datasets, records)
         for identity, item in datasets.items():
-            path = local_path(root, item.get("path"))
+            path = files[identity]
             require(path.suffix.lower() not in {".py", ".pyc", ".ps1", ".sh", ".bat", ".cmd", ".mod", ".hoc", ".jl", ".c", ".cpp"},
                     f"Source code is not result data: {identity}")
             require(item.get("kind") in ("raw", "table"), f"Invalid dataset kind: {identity}")
@@ -227,11 +269,14 @@ def check_project(project, analysis):
         for identity in datasets:
             source_runs(identity)
         figures = entries(manifest.get("figures"), "figures")
+        non_figures = {_file_id(path) for path in (report_file, *files.values())}
+        non_figures.update(_file_id(local_path(root, item.get("code"))) for item in figures.values())
         for identity, item in figures.items():
             for file in strings(item.get("files"), f"{identity}.files"):
-                local_path(root, file)
+                path = local_path(root, file)
+                require(_file_id(path) not in non_figures,
+                        f"Figure file must differ from the report, source and datasets: {file}")
             references(item.get("data_ids"), datasets, f"{identity}.data_ids")
-            local_path(root, item.get("code"))
             file_reference(root, item.get("design_ref"))
             for key in ("command", "caption", "selection"):
                 nonempty(item.get(key), f"{identity}.{key}")
@@ -308,7 +353,7 @@ def check_project(project, analysis):
         report.update(status="passed", analysis_id=manifest["analysis_id"], run_statuses=run_states,
                       datasets_checked=len(datasets), figures_checked=len(figures), required_results=required_count,
                       required_construction_steps=required_steps)
-    except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError, csv.Error, RecursionError) as error:
         report["issues"].append(str(error))
     return report
 

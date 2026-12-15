@@ -62,6 +62,8 @@ def reference_definition(target, datasets, *, prospective=False):
     require(ref["dataset_id"] in datasets, "配对预测误差的留出实测队列未随该比较登记")
     data = datasets[ref["dataset_id"]]
     waiting = prospective and data.get("available") is False
+    require(not target.get("source_id") or target["source_id"] == data.get("source_id"),
+            "配对预测误差目标的来源编号与留出队列不一致")
     require(data.get("kind") == "biological" and data.get("source_class") == "measured_record"
             and data.get("role") == "evaluation" and data.get("used_for_selection") is False
             and (data.get("available") is True and data.get("comparable") is True
@@ -72,6 +74,11 @@ def reference_definition(target, datasets, *, prospective=False):
             and PurePosixPath(actual.partition("#")[0]).suffix.lower() == ".csv"
             and data.get("value_column") == ref["column"] and data.get("unit_column") != ref["column"],
             "目标须引用该留出队列的实际逐单位 CSV 及其登记观测列")
+    where = data.get("unit_where", {})
+    require(isinstance(where, dict) and not {ref["column"], data.get("unit_column")}.intersection(where),
+            "留出队列不能按独立单位编号或响应值筛选区间样本")
+    require(all(str(v) == str(where[k]) for k, v in rule["where"].items() if k in where),
+            "预测与实测采用了不同分层")
     ids = data.get("observation_ids", [])
     require(isinstance(ids, list) and all(isinstance(x, str) and x.strip() == x and x for x in ids)
             and len(ids) == len(set(ids)), "队列登记须使用可区分的真实单位编号")
@@ -121,7 +128,7 @@ class RecordedUnits:
         key, column = reference["dataset_id"], reference["column"]
         datasets = {d["id"]: d for d in self.saved["datasets"]}
         current = {d["id"]: d for d in self.review.get("datasets", [])}
-        require(self.dataset_ids and key in self.dataset_ids and key in datasets and key in current,
+        require(isinstance(self.dataset_ids, (list, tuple, set)) and key in self.dataset_ids and key in datasets and key in current,
                 "预测误差的实测队列未随该比较事前登记")
         data = reference_definition(target, datasets)
         fields = ("kind", "role", "source_id", "source_ref", "files", "observations_ref", "source_class", "evidence_type",
@@ -167,7 +174,6 @@ class RecordedUnits:
                 and all(v == data_context[k] for k, v in context.items() if k in data_context), "预测与试验的比较条件不符")
         selected = {**context, **data_context}
         where = data.get("unit_where", {})
-        require(all(str(v) == str(where[k]) for k, v in rule["where"].items() if k in where), "预测与实测采用了不同分层")
         unit_column = data.get("unit_column") or selected["statistical_unit"]
         check_unit(data_context, unit_column)
         values = unit_values(path, unit_column, column, expected_ids=ids,

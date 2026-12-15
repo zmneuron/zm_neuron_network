@@ -162,6 +162,47 @@ class MismatchTests(unittest.TestCase):
         self.assertEqual(group["outcome"], "undistinguished")
         self.assertEqual(group["missing_or_inconsistent"], ["rc-185.json"])
 
+    def test_empty_required_summary_is_not_evidence_of_agreement(self):
+        result = mismatch.diagnose(self.root, {}, {}, {}, {}, dict(status="not_evaluated", rows=[]))
+        self.assertEqual(result["status"], "needs_review")
+        self.assertIn("校准目标", result["next_action"])
+
+    def test_split_metrics_must_follow_registered_bindings_on_one_completed_run(self):
+        config = {"R": 185}
+        digest = calibration.fingerprint(config)
+        fixture.dump(self.root, "config.json", config)
+        fixture.dump(self.root, "runs/test/run.json", dict(
+            stage="simulation", status="completed", review_context={"requirements_sha256": "original"},
+            command=["python", "model.py"], config_ref="config.json", code_sha256={"model.py": "unchanged"},
+            parents=[], working_directory=".", environment={"python": "test"}, input_sha256={}, output_sha256={}))
+        targets = [dict(self.target, id=k) for k in ("a", "b")]
+        plan = dict(review={"baseline_sha256": "original"})
+        entries, scores, bindings = {}, {}, []
+        saved = dict(criteria={"targets.json":targets}, scope={"requirements": {
+            "q": {"acceptance": {"comparisons": bindings}}}})
+        for target in targets:
+            key = target["id"]
+            sample = {k: target[k] for k in ("metric", "condition", "unit", "statistic", "data_role")}
+            sample.update(status="observed", value=-12, source={"column": key})
+            entries[key] = dict(run_ref="runs/test/run.json", measurements_ref=key + ".json", dataset_ids=["study"])
+            fixture.dump(self.root, key + ".json", {key: sample})
+            bindings.append(dict(id=key, targets_ref="targets.json", target_ids=[key]))
+            score = calibration.score_targets(targets, {key: sample}, candidate_id="one",
+                                               config=config, data_role="calibration")
+            scores[key] = dict(score, axis="calibration", run_ref=entries[key]["run_ref"], targets_ref="targets.json")
+
+        def outcome():
+            grouped = mismatch._registered_runs(self.root, plan, saved, entries, scores,
+                                                {digest: ("config.json", config)}, None)
+            return grouped[digest][0]["passed"]
+
+        self.assertTrue(outcome())
+        scores["b"]["status"] = "invalid_run"
+        self.assertIsNone(outcome())
+        scores["b"]["status"] = "pending"
+        bindings.clear()  # Without prior assignments one cannot discard the other required row.
+        self.assertIsNone(outcome())
+
     def test_incompatible_command_line_options_suppress_attribution(self):
         group, = self.run_contrast(["instant", "rc"], extra_flag="--different-observation")["contrasts"]
         self.assertEqual(group["outcome"], "undistinguished")
@@ -184,6 +225,7 @@ class MismatchTests(unittest.TestCase):
         report = dict(full_model_task=True, final_model_ready=True, checks=checks, issues=[],
                       axes={"calibration": {"status": "satisfied"}, "independent_evaluation": {"status": "supported"}})
         self.assertTrue(mismatch.empirical_agreement(report)["matches_real_data"])
+        self.assertFalse(mismatch.empirical_agreement(dict(report, status="failed"))["matches_real_data"])
         checks["final_evidence"]["empirical_evaluation"]["status"] = "not_supported"
         self.assertEqual(mismatch.empirical_agreement(report)["status"], "prediction_not_supported")
         self.assertFalse(mismatch.empirical_agreement(report)["matches_real_data"])

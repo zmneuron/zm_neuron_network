@@ -1,0 +1,4 @@
+# Complete offline software test suite. Original NWB files and plots are optional.
+numpy
+scipy
+Pillow

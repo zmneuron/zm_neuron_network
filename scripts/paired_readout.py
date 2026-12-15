@@ -3,26 +3,55 @@ from __future__ import annotations
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 import json
 import math
 from pathlib import Path
 from statistics import mean, stdev
 
 
+def _finite_number(value):
+    """Convert a tabulated value without turning underflow or a flag into a measured zero."""
+    try:
+        if not isinstance(value, bool):
+            result = float(value)
+            if math.isfinite(result) and (result or not Decimal(str(value))):
+                return result
+    except (InvalidOperation, OverflowError, TypeError, ValueError):
+        pass
+    raise ValueError(f"Expected a finite numerical observation in range: {value!r}")
+
+
+def _critical_95(df):
+    """Two-sided 95% critical value for a Student t with df degrees of freedom.
+
+    T² / (df + T²) has the Beta(1/2, df/2) law. Inverting the central
+    probability directly avoids version-dependent inverse-t rounding and
+    subtracting a near-one tail quantile at large df.
+    """
+    try:
+        from scipy.special import betaincinv
+    except ImportError as exc:
+        raise ValueError("SciPy is required for the Student t interval") from exc
+    x = float(betaincinv(.5, df / 2, .95))
+    if not 0 < x < 1:
+        raise ValueError("Invalid Student t critical value")
+    return math.sqrt(df * x / (1 - x))
+
+
 def mean_interval(values):
     """Student's two-sided interval for the mean of independent unit values."""
     values = list(values)
-    if not values or not all(map(math.isfinite, values)):
+    if not values or any(isinstance(v, bool) or not math.isfinite(v) for v in values):
         raise ValueError("An interval requires finite unit values")
     estimate = mean(values)
     interval = None
     if len(values) >= 2:
-        try:
-            from scipy.special import stdtrit
-        except ImportError as exc:
-            raise ValueError("SciPy is required for the Student t interval") from exc
-        critical = float(stdtrit(len(values) - 1, 0.975))
-        radius = critical * stdev(values) / math.sqrt(len(values))
+        critical = _critical_95(len(values) - 1)
+        sd = stdev(values)
+        radius = critical * sd / math.sqrt(len(values))
+        if not math.isfinite(radius):
+            radius = (critical / math.sqrt(len(values))) * sd
         interval = [estimate - radius, estimate + radius]
     if not math.isfinite(estimate) or (interval is not None and not all(map(math.isfinite, interval))):
         raise ValueError("Nonfinite unit mean or interval")
@@ -42,7 +71,11 @@ def _groups(path, unit_id, column, levels, arm, expected_ids, where, context):
     groups = {level: {} for level in levels}
     where = {} if where is None else where
     context = {} if context is None else context
-    if not isinstance(where, dict) or arm in where:
+    if unit_id == column or not all(isinstance(k, str) and k.strip() for k in (unit_id, column)):
+        raise ValueError("Specify separate unit ID and readout columns")
+    if (not isinstance(where, dict) or {arm, unit_id, column}.intersection(where)
+            or not all(isinstance(k, str) and k.strip() and (isinstance(v, str) or
+                       type(v) in (int, float) and math.isfinite(v)) for k, v in where.items())):
         raise ValueError("Invalid shared stratum selection")
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:
         rows = csv.DictReader(stream, strict=True)
@@ -50,7 +83,7 @@ def _groups(path, unit_id, column, levels, arm, expected_ids, where, context):
         columns = {unit_id, column, *where}
         if arm is not None:
             columns.add(arm)
-        if len(header) != len(set(header)) or not columns <= set(header):
+        if not all(k.strip() for k in header) or len(header) != len(set(header)) or not columns <= set(header):
             raise ValueError("Missing or duplicated CSV columns")
         labels = set(header).intersection(context) - {arm, unit_id}
         level = context.get("statistical_unit")
@@ -68,9 +101,9 @@ def _groups(path, unit_id, column, levels, arm, expected_ids, where, context):
             key = row[unit_id].strip()
             if any(row[k].strip() != key for k in unit_aliases):
                 raise ValueError("The row ID differs from its registered independent unit")
-            value = float(row[column])
-            if not key or key in groups[name] or not math.isfinite(value):
-                raise ValueError(f"Missing unit, repeated observation or nonfinite {column} in {name}: {key}")
+            value = _finite_number(row[column])
+            if not key or key in groups[name]:
+                raise ValueError(f"Missing unit or repeated observation for {column} in {name}: {key}")
             groups[name][key] = value
     ids = groups[levels[0]].keys()
     if not ids or any(values.keys() != ids for values in groups.values()):

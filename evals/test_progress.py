@@ -85,7 +85,11 @@ class ProgressChecks(unittest.TestCase):
         self.assertFalse(self.row(result, "component", "adverse")["checked"])
         self.assertEqual(self.row(result, "component", "regulation")["state"], "not_applicable")
         self.assertIn("十细胞 LIF", result["table_markdown"])
-        self.assertIn("Actual generated data", result["table_markdown"])
+        table = result["table_markdown"]
+        duration = self.read("results/r1/config_used.json")["duration_ms"]
+        self.assertIn(f"已核实 {self.observed['cells']} 个细胞", table)
+        self.assertIn(f"积分 {duration:g} ms，共送达 {self.observed['delivered_events']} 个突触事件", table)
+        self.assertIn(f"平均发放率为 {self.observed['mean_rate_hz']:.6g} Hz", table)
         self.assertIn("![analyze：rates_figure]", result["markdown"])
 
     def test_declared_complete_without_actual_check_gets_no_tick(self):
@@ -146,6 +150,29 @@ class ProgressChecks(unittest.TestCase):
         self.analysis["construction_steps"][0]["observation"] = "Different in-memory assertion"
         result = self.render()
         self.assertFalse(any(r["checked"] for r in result["rows"]))
+
+    def test_unsaved_or_ambiguous_plan_cannot_borrow_old_pass(self):
+        self.plan["review"] = {"model_components": ["baseline", "adverse"]}
+        result = self.render()
+        self.assertFalse(result["checks"]["current_inputs"])
+        self.assertFalse(any(r["checked"] for r in result["rows"]))
+        other = self.root / "docs/old_plan.json"
+        other.write_text(json.dumps(self.plan), encoding="utf8")
+        cmd = [sys.executable, "-B", "-X", "utf8", str(SKILL / "scripts/show_progress.py"),
+               "--project", str(self.root), "--plan", "docs/old_plan.json", "--output", "old.md"]
+        self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+        self.assertFalse((self.root / "old.md").exists())
+
+    def test_a_required_step_cannot_be_removed_by_declaring_it_not_applicable(self):
+        self.analysis["construction_steps"][-1].update(status="not_applicable", required=True, reason="已跳过。")
+        self.save()
+        self.assertFalse(self.row(self.render(), "component", "baseline")["checked"])
+
+    def test_future_time_does_not_establish_a_running_process(self):
+        self.analysis["construction_steps"][-1].update(status="running", reason="等待结果。",
+                                                        last_checked_at="2999-01-01T10:00:00+00:00")
+        self.save()
+        self.assertEqual(self.row(self.render(), "step", "analyze")["state"], "unverified")
 
     def test_other_model_version_cannot_borrow_step_ticks(self):
         self.plan["model_version"] = "different"
@@ -257,6 +284,23 @@ class ProgressChecks(unittest.TestCase):
         result = self.render(review)
         self.assertFalse(self.row(result, "axis", "execution")["checked"])
         self.assertFalse(self.row(result, "axis", "calibration")["checked"])
+        self.assertFalse(self.row(result, "axis", "scientific_answer")["checked"])
+        self.assertFalse(self.row(result, "axis", "delivery")["checked"])
+
+    def test_saved_report_changes_invalidate_previous_delivery_review(self):
+        self.use("supported")
+        review = review_project.check_review(self.root)
+        with (self.root / self.analysis["report"]).open("a", encoding="utf8") as stream:
+            stream.write("\n已改写结论，待重新核对。")
+        self.assertFalse(self.row(self.render(review), "axis", "delivery")["checked"])
+
+    def test_a_failed_review_or_text_boolean_does_not_establish_a_completed_negative_test(self):
+        self.use("unsupported")
+        review = review_project.check_review(self.root)
+        for change in (dict(status="failed", negative_test_completed=True), dict(negative_test_completed="false"),
+                       dict(consistent="false", negative_test_completed=True)):
+            self.assertEqual(self.row(self.render(dict(review, **change)), "axis", "independent_evaluation")["state"],
+                             "not_supported")
 
     def test_render_is_read_only_and_deterministic(self):
         before = {str(p):p.read_bytes() for p in self.root.rglob("*") if p.is_file()}

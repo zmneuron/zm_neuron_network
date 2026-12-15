@@ -12,7 +12,8 @@ import math
 from collections import Counter
 from pathlib import Path
 
-from check_records import checked_files, fingerprint, local, verify_check
+from check_records import (checked_files, csv_records, finite, fingerprint, local,
+                           parse_json, pointer_tokens, verify_check)
 
 
 UNITS = {
@@ -35,12 +36,7 @@ REQUIRED = {
 }
 
 
-def reject_constant(value):
-    raise ValueError(f"Non-finite JSON constant: {value}")
-
-
-def parse_json(text):
-    return json.loads(text, parse_constant=reject_constant)
+INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, csv.Error)
 
 
 def read_json(path):
@@ -48,6 +44,8 @@ def read_json(path):
 
 
 def unit_name(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected an explicit nonempty unit")
     return value.strip().replace("µ", "u").replace("μ", "u")
 
 
@@ -66,7 +64,7 @@ def unit_scale(unit):
 
 
 def number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if not finite(value):
         raise ValueError(f"Expected finite number, got {value!r}")
     return value
 
@@ -100,7 +98,11 @@ def convert(value, source_unit, target_unit):
         raise ValueError(f"Incompatible dimensions or quantity kinds: {source_unit} -> {target_unit}")
     if isinstance(value, list):
         return [convert(item, source_unit, target_unit) for item in value]
-    return number(value) * source[1] / target[1]
+    value = number(value)
+    converted = value * (source[1] / target[1])
+    if not finite(converted) or value != 0 and converted == 0:
+        raise ValueError(f"Unit conversion outside numeric range: {value} {source_unit} -> {target_unit}")
+    return converted
 
 
 def same(actual, expected, rtol=1e-9, atol=0.0):
@@ -116,16 +118,15 @@ def same(actual, expected, rtol=1e-9, atol=0.0):
 
 
 def pointer(config, path):
-    if not path.startswith("/"):
-        raise ValueError(f"Config path must be a JSON pointer: {path!r}")
     value = config
-    for token in path[1:].split("/"):
-        token = token.replace("~1", "/").replace("~0", "~")
+    for token in pointer_tokens(path):
         if isinstance(value, list):
-            if not token.isdigit() or str(int(token)) != token:
+            if not token.isascii() or not token.isdigit() or str(int(token)) != token:
                 raise ValueError(f"Invalid array index in {path}")
             value = value[int(token)]
         else:
+            if not isinstance(value, dict):
+                raise ValueError(f"Cannot descend into scalar field in {path}")
             value = value[token]
     return value
 
@@ -141,9 +142,9 @@ def check_config_unit(config, path, model_unit, identity, review):
             break
     declared = parent.get("unit") if isinstance(parent, dict) else None
     unit = unit_name(model_unit)
-    if leaf in {"value", "lower", "upper", "bounds"} and isinstance(declared, str):
+    if leaf in {"value", "lower", "upper", "bounds"} and isinstance(parent, dict) and "unit" in parent:
         expected = unit_scale(unit_name(declared))
-        if expected is not None and expected != unit_scale(unit):
+        if unit_name(declared) != unit and (expected is None or expected != unit_scale(unit)):
             raise ValueError(f"Config declares {declared} for {leaf}, mapping declares {model_unit}")
         return
     # A name is a clue, not a schema. Keep a dimensionless fallback visible for manual review.
@@ -170,21 +171,33 @@ def numeric_paths(value, prefix=""):
 
 
 def csv_rows(path, required):
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        fields = reader.fieldnames or []
-        if len(fields) != len(set(fields)) or not required.issubset(fields):
-            raise ValueError(f"Missing or duplicate columns in {path.name}: {sorted(required - set(fields))}")
-        for line, row in enumerate(reader, 2):
-            if None in row or any(value is None for value in row.values()):
-                raise ValueError(f"Malformed CSV row: {path.name}:{line}")
-            yield {key: value.strip() for key, value in row.items()}
+    for row in csv_records(path, required):
+        yield {key: value.strip() for key, value in row.items()}
 
 
 def artifact(project, reference):
-    path = reference.split("#", 1)[0]
-    if not path or not (project / path).is_file():
-        raise ValueError(f"Referenced local file not found: {reference}")
+    return local(project, reference)
+
+
+def _parameter_value(value):
+    if isinstance(value, list):
+        if not value:
+            raise ValueError("Empty array cannot define a mapped parameter")
+        for item in value:
+            _parameter_value(item)
+    elif value is None or isinstance(value, dict):
+        raise ValueError("Use a scalar/list value; map distribution fields separately")
+
+
+def _check_mappings(rows):
+    # Check each proper prefix directly, including when the child appears first.
+    paths = {row["config_path"] for row in rows}
+    for path in paths:
+        tokens = path.split("/")
+        for index in range(2, len(tokens)):
+            parent = "/".join(tokens[:index])
+            if parent in paths:
+                raise ValueError(f"Overlapping parameter mappings: {parent} and {path}")
 
 
 def check_project(project, config_path, parameters_path, network_path=None, runtime_path=None):
@@ -199,18 +212,22 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
         report["issues"].append({"check": check, "detail": str(detail)})
 
     try:
-        config = read_json(project / config_path)
+        config = read_json(local(project, str(config_path)))
         if not isinstance(config, dict):
             raise ValueError("Resolved config must be a JSON object")
         numeric = set(numeric_paths(config))
         report["numeric_config_values"] = len(numeric)
-        rows = list(csv_rows(project / parameters_path, REQUIRED))
+        rows = list(csv_rows(local(project, str(parameters_path)), REQUIRED))
         if not rows:
             raise ValueError("Parameter mapping has no data rows")
-    except (OSError, ValueError, TypeError) as error:
+    except INPUT_ERRORS as error:
         issue("input", error)
         return report
 
+    try:
+        _check_mappings(rows)
+    except ValueError as error:
+        issue("parameter", error)
     covered, ids, paths, units = set(), set(), set(), {}
     for row in rows:
         identity = row["parameter_id"]
@@ -226,8 +243,7 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
                 raise ValueError("Method, rationale and model_unit are required")
             artifact(project, row["code_ref"])
             expected = parse_json(row["model_value"])
-            if expected is None or isinstance(expected, dict):
-                raise ValueError("Use a scalar/list value; map distribution fields separately")
+            _parameter_value(expected)
             actual = pointer(config, path)
             check_config_unit(config, path, row["model_unit"], identity, report["manual_review"])
             rtol = number(float(row.get("rtol") or "1e-9"))
@@ -262,12 +278,11 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
                 raise ValueError("integer must be true, false or empty")
             if row.get("integer", "").lower() == "true" and not all(float(x).is_integer() for x in values(actual)):
                 raise ValueError("Expected integer value(s)")
-            for leaf in numeric:
-                if leaf == path or leaf.startswith(path + "/"):
-                    covered.add(leaf)
-                    units[leaf] = unit_name(row["model_unit"])
+            for leaf in numeric_paths(actual, path):
+                covered.add(leaf)
+                units[leaf] = unit_name(row["model_unit"])
             units[path] = unit_name(row["model_unit"])
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        except INPUT_ERRORS as error:
             issue("parameter", f"{identity or '(unnamed)'} {path}: {error}")
     missing = sorted(numeric - covered)
     if missing:
@@ -275,15 +290,15 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
 
     if network_path is not None:
         try:
-            network = read_json(project / network_path)
+            network = read_json(local(project, str(network_path)))
             check_network(project, config, units, network, report, issue)
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        except INPUT_ERRORS as error:
             issue("network_input", error)
     report["runtime_checked"] = False
     if runtime_path is not None:
         try:
             check_runtime(project, config_path, config, rows, runtime_path, report)
-        except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as error:
+        except INPUT_ERRORS as error:
             issue("runtime_parameters", error)
     report["status"] = "passed" if not report["issues"] else "failed"
     return report
@@ -291,7 +306,7 @@ def check_project(project, config_path, parameters_path, network_path=None, runt
 
 def check_runtime(project, config_path, config, mappings, runtime_path, report):
     runtime = read_json(local(project, str(runtime_path)))
-    if runtime.get("schema_version") != 1:
+    if not isinstance(runtime, dict) or type(runtime.get("schema_version")) is not int or runtime["schema_version"] != 1:
         raise ValueError("Unsupported runtime parameter schema")
     if runtime.get("config_sha256") != fingerprint(local(project, str(config_path))):
         raise ValueError("Runtime export belongs to another configuration")
@@ -317,7 +332,7 @@ def check_runtime(project, config_path, config, mappings, runtime_path, report):
         if local(project, item["getter_ref"]) not in checked_code:
             raise ValueError(f"Getter implementation is not bound to runtime export: {identity}")
         ids, actual = item.get("object_ids"), item.get("values")
-        if not isinstance(ids, list) or not ids or any(not isinstance(x, str) or not x for x in ids) or len(ids) != len(set(ids)):
+        if not isinstance(ids, list) or not ids or any(not isinstance(x, str) or not x.strip() for x in ids) or len(ids) != len(set(ids)):
             raise ValueError(f"Missing/duplicate runtime object IDs: {identity}")
         if not isinstance(actual, list) or len(actual) != len(ids):
             raise ValueError(f"Runtime object/value count mismatch: {identity}")
@@ -390,7 +405,7 @@ def check_network(project, config, units, spec, report, issue):
         bounds[axis] = pair
     cells = {}
     actual_counts = Counter()
-    for row in csv_rows(project / cells_spec["path"], {"cell_id", "population"} | set(coordinates)):
+    for row in csv_rows(local(project, cells_spec["path"]), {"cell_id", "population"} | set(coordinates)):
         identity, population = row["cell_id"], row["population"]
         if not identity or identity in cells:
             issue("cells", f"Missing or duplicate cell_id: {identity}")
@@ -424,12 +439,18 @@ def check_network(project, config, units, spec, report, issue):
     if UNITS.get(unit_name(delay_unit), (None,))[0] != "time":
         raise ValueError("Delay unit must be a supported time unit")
     constraints = {}
+    contact_targets = {}
     for label, rule in projections.items():
-        if not isinstance(rule, dict):
+        if not label.strip() or not isinstance(rule, dict):
             raise ValueError(f"Projection rule must be an object: {label}")
         if rule["source"] not in counts or rule["target"] not in counts:
             raise ValueError(f"Unknown projection population: {label}")
         constraints[label] = {}
+        if "count_path" in rule:
+            count = number(configured(rule["count_path"], "count"))
+            if count < 0 or not float(count).is_integer():
+                raise ValueError(f"Invalid projection count: {label}")
+            contact_targets[label] = int(count)
         for quantity, unit in (("weight", weight_unit), ("delay", delay_unit)):
             exact, interval = rule.get(quantity + "_path"), rule.get(quantity + "_bounds_path")
             if bool(exact) == bool(interval):
@@ -440,10 +461,12 @@ def check_network(project, config, units, spec, report, issue):
                     raise ValueError(f"Invalid bounds: {label} {quantity}")
             else:
                 number(value)
+            if quantity == "delay" and (value[0] if interval else value) < 0:
+                raise ValueError(f"Negative configured delay: {label}")
             constraints[label][quantity] = (bool(interval), value)
-    seen, edge_counts = set(), Counter()
+    seen, edge_counts = set(), Counter(dict.fromkeys(projections, 0))
     required = {"source_id", "target_id", "projection", "weight", "delay"}
-    for row in csv_rows(project / edge_spec["path"], required):
+    for row in csv_rows(local(project, edge_spec["path"]), required):
         source, target, label = row["source_id"], row["target_id"], row["projection"]
         edge_counts[label] += 1
         if source not in cells or target not in cells or label not in projections:
@@ -465,6 +488,12 @@ def check_network(project, config, units, spec, report, issue):
             valid = expected[0] <= actual <= expected[1] if interval else same(actual, expected)
             if not valid or (quantity == "delay" and actual < 0):
                 issue(quantity, f"{source}->{target} {label}: {actual} vs {expected}")
+    for label in projections:
+        if label in contact_targets:
+            if edge_counts[label] != contact_targets[label]:
+                issue("projection_counts", f"{label}: expected {contact_targets[label]} contacts, observed {edge_counts[label]}")
+        elif not edge_counts[label]:
+            report["manual_review"].append(dict(projection=label, reason="该通路没有导出连接。请核对零连接是否符合设计和实际抽样。"))
     report["summary"]["connections_checked"] = True
     report["summary"]["contacts_by_projection"] = dict(edge_counts)
 
@@ -481,11 +510,13 @@ def main(argv=None):
     report = check_project(args.project, args.config, args.parameters, args.network, args.runtime)
     text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     if args.output:
-        output = args.project / args.output
         try:
+            output = (args.project / args.output).resolve()
+            if not output.is_relative_to(args.project.resolve()):
+                raise ValueError("Report output outside project")
             with output.open("x", encoding="utf-8") as stream:
                 stream.write(text + "\n")
-        except OSError as error:
+        except (OSError, ValueError) as error:
             report["status"] = "failed"
             report["issues"].append({"check": "report_output", "detail": str(error)})
             text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)

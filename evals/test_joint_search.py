@@ -122,9 +122,36 @@ class JointSearchTests(unittest.TestCase):
         self.assertEqual(report["tasks_with_failed_attempts"], 1)
         self.assertEqual(joint_search.check_runs(r, saved, "other-study", runs, "v1")["completed_tasks"], 0)
         self.assertEqual(joint_search.check_runs(r, saved, "rc-grid", runs, "v2")["completed_tasks"], 0)
+        altered = dict(saved, joint_search=dict(saved["joint_search"], development_tasks=0))
+        with self.assertRaisesRegex(ValueError, "任务数"):
+            joint_search.check_runs(r, altered, "rc-grid", [], "v1")
+        table = r / "done/fit.csv"
+        lines = table.read_text().splitlines()
+        for variant, message in (
+                ([lines[0] + ",status", *(line + ",completed" for line in lines[1:])], "表头重名"),
+                ([*lines, lines[1].replace("completed", "failed")], "状态冲突"),
+                ([*lines, lines[1] + ",extra"], "行与表头不符")):
+            with self.subTest(message=message):
+                table.write_text("\n".join(variant) + "\n")
+                record = fixture.read(r, "done/run.json")
+                record["output_sha256"]["done/fit.csv"] = check_records.fingerprint(table)
+                fixture.dump(r, "done/run.json", record)
+                with self.assertRaisesRegex(ValueError, message):
+                    joint_search.check_runs(r, saved, "rc-grid", runs, "v1")
         (r / "done/fit.csv").write_text("config_ref,condition,repeat,status\n")
         with self.assertRaises(ValueError):
             joint_search.check_runs(r, saved, "rc-grid", runs, "v1")
+
+    def test_same_named_reference_must_match_the_preserved_config(self):
+        ref = self.grid["reference_ref"]
+        self.configs[ref] = dict(self.configs[ref], undeclared=True)
+        with self.assertRaisesRegex(ValueError, "原始配置与同名候选"):
+            self.design()
+
+    def test_whitespace_does_not_create_an_extra_repetition(self):
+        self.grid["repeats"] = [1, "1 "]
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            self.design()
 
     def test_derived_values_follow_the_equation_and_structure_is_fixed(self):
         self.grid["derived"] = {"/tau":{"operation":"product", "operands":["/R","/C",0.001]}}

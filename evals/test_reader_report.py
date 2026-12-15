@@ -106,6 +106,34 @@ class ReaderReportTests(unittest.TestCase):
         for identity in ("F2", "F4", "F6"):
             self.assertTrue(any(f"{identity} not displayed" in msg for msg in report["issues"]))
 
+    def test_invisible_or_nonportable_reader_content_cannot_substitute_for_results(self):
+        self.delivered()
+        page = self.root / "docs/results.html"
+        body = page.read_text(encoding="utf8")
+        number = "Active gamma/B＝1.048"
+        for changed, fragment in (
+            (body.replace(number, number+"e-4"), "missing value"),
+            (body.replace(number, "").replace("</title>", " "+number+"</title>"), "missing value"),
+            (body.replace("<img ", '<img style="opacity: 0%" '), "not displayed"),
+            (body.replace("<img ", '<img width="0" '), "not displayed"),
+            ('<style>img.hidden {display:none}</style>'+body.replace("<img ", '<img class="hidden" '), "not displayed"),
+            (body.replace("<html>", '<html><base href="https://example.invalid/">'), "base"),
+        ):
+            with self.subTest(fragment=fragment):
+                page.write_text(changed, encoding="utf8")
+                issues = []
+                rr.reader_files(self.root, self.spec, issues)
+                self.assertTrue(any(fragment in msg for msg in issues), issues)
+        page.write_text(body, encoding="utf8")
+        md = self.root / "docs/results.md"
+        text = md.read_text(encoding="utf8")
+        for hidden in ('<span hidden>'+number+'</span>', '[source](ref "'+number+'")', "<!--"+number, "~~~\n"+number):
+            with self.subTest(hidden=hidden):
+                md.write_text(text.replace(number, hidden), encoding="utf8")
+                issues = []
+                rr.reader_files(self.root, self.spec, issues)
+                self.assertTrue(any("missing value" in msg for msg in issues), issues)
+
     def test_clean_report_must_resolve_its_own_images(self):
         self.delivered("--copy-link")
         report=self.rebuild("--copy-link","--omit-copy")
@@ -142,6 +170,25 @@ class ReaderReportTests(unittest.TestCase):
         self.spec["inputs"].append("docs/results.html")
         report=rr.check(self.root,self.spec)
         self.assertTrue(any("separate files" in x for x in report["issues"]))
+
+    def test_receipt_cannot_replace_existing_non_reader_data(self):
+        self.delivered()
+        unrelated = self.root / "analysis.json"
+        unrelated.write_text('{"analysis_id":"keep original"}', encoding="utf8")
+        self.spec["receipt"] = unrelated.name
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.rebuild()
+        self.assertEqual(unrelated.read_text(encoding="utf8"), '{"analysis_id":"keep original"}')
+
+    def test_refresh_only_reader_receipt_and_reject_invalid_success_state(self):
+        self.delivered()
+        self.assertEqual(self.rebuild()["status"], "passed")
+        self.assertEqual(self.rebuild()["status"], "passed")
+        receipt = self.root / "receipt.json"
+        record = json.loads(receipt.read_text(encoding="utf8"))
+        for change in (dict(returncode=False), dict(command=[]), dict(reader_issues="")):
+            receipt.write_text(json.dumps(dict(record, **change)), encoding="utf8")
+            self.assertEqual(rr.check(self.root, self.spec)["status"], "failed")
 
 
 if __name__=="__main__":

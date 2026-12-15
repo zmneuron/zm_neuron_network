@@ -14,12 +14,12 @@ import json
 import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import statistics
 
 import calibration
 import precision
 from check_model import pointer
-from check_records import fingerprint, local, read, require, verify_run
+from check_records import csv_number, fingerprint, local, parse_json, read, require, same_readout, verify_run
+from measurements import SCALARS, STATISTICS, aggregate, check_statistic, csv_statistic
 from delivery_response import _same_config
 from recovery_fraction import FRACTION_UNITS, RECOVERY_FIELDS, UNIT_FIELDS, recovery_columns, validate_recovery
 from scientific_review import RUN_CHECKS, _design_plan, _mechanism_plan, _raw_rows, _review_run_check
@@ -126,7 +126,7 @@ PURPOSES = {"fit", "prediction", "reference", "mechanism", "design", "observatio
 
 
 def _where(value, label):
-    """Use the same exact cell-text equality as review_project._csv_statistic."""
+    """Use the same exact cell-text equality as measurements.csv_statistic."""
     values = _mapping(value, label)
     for column, cell in values.items():
         _text(column, label + " 列名")
@@ -151,7 +151,7 @@ def _selector(rule, *, raw=False):
             else:
                 _selector(child, raw=True)
         return
-    require(op in {"first", "mean", "sum", "median", "count", "zero_fraction", "pearson", "recovery_fraction"}, "未知取数运算 " + op)
+    require(op in SCALARS | {"count", "pearson", "recovery_fraction"}, "未知取数运算 " + op)
     allowed = {"file", "column", "column_unit", "operation", "where", "where_units", "row_key"}
     file = _text(rule.get("file"), "取数 file")
     parts = PurePosixPath(file)
@@ -192,7 +192,9 @@ def _selectors(binding, targets):
             if key in selectors:
                 require(_same_config(selectors[key], target.get("precision")), "selectors 与目标的 precision 取数定义不同")
         else:
-            _selector(_lookup(selectors, key, "selectors"))
+            rule = _lookup(selectors, key, "selectors")
+            _selector(rule)
+            check_statistic(target, rule)
 
 
 def _statistical_rows(rule, result_unit):
@@ -247,6 +249,27 @@ def _expected_config(base, changes):
     return expected
 
 
+def _response_unit(root, data, ref, files):
+    if data.get("unit_join", {}).get("axis") == "columns":
+        index = data["unit_join"]["index_column"]
+        _text(data.get("unit_where", {}).get(index), "按列存放的实测表中该目标的行标识")
+        value_column = None
+    else:
+        value_column = _text(data.get("value_column"), "实测响应的 value_column")
+        require(value_column not in {data.get("unit_column"), data["context"]["statistical_unit"]},
+                "实测数值与实验单位编号须分别取列 " + ref)
+    units = [u for u in (data["context"].get("unit"), data.get("fields", {}).get(value_column, {}).get("unit")) if u]
+    if data.get("measurement_ref"):
+        from claim_sources import measurement
+        method = data["measurement_ref"]
+        require(method.partition("#")[0] in {s.partition("#")[0] for s in files}, "实测读数定义须随数据登记")
+        units.append(measurement(root, method)["unit"])
+    if not units:
+        raise Pending("待补实测响应列的单位 " + ref)
+    require(len(set(units)) == 1, "实测响应列的单位登记互相冲突 " + ref)
+    return units[0]
+
+
 def _evaluation_sources(root, target, selected, *, allow_planned=False):
     """Identify the reserved response table for this endpoint, before examining its values."""
     ref = target["source_ref"]
@@ -266,24 +289,7 @@ def _evaluation_sources(root, target, selected, *, allow_planned=False):
         path = (root / ref.partition("#")[0]).resolve() if planned else _path(root, ref, "留出响应表")
         require(ref in files and path.is_relative_to(root) and path.suffix.lower() in TABLE_DELIMITERS,
                 "目标须引用已登记、可读取的实测响应表 " + ref)
-        if data.get("unit_join", {}).get("axis") == "columns":
-            index = data["unit_join"]["index_column"]
-            _text(data.get("unit_where", {}).get(index), "按列存放的实测表中该目标的行标识")
-            value_column = None
-        else:
-            value_column = _text(data.get("value_column"), "实测响应的 value_column")
-            require(value_column not in {data.get("unit_column"), data["context"]["statistical_unit"]},
-                    "实测数值与实验单位编号须分别取列 " + ref)
-        units = [u for u in (data["context"].get("unit"), data.get("fields", {}).get(value_column, {}).get("unit")) if u]
-        if data.get("measurement_ref"):
-            from claim_sources import measurement
-            method = data["measurement_ref"]
-            require(method.partition("#")[0] in {s.partition("#")[0] for s in files}, "实测读数定义须随数据登记")
-            units.append(measurement(root, method)["unit"])
-        if not units:
-            raise Pending("待补独立实测响应列的单位 " + ref)
-        require(len(set(units)) == 1, "独立实测响应列的单位登记互相冲突 " + ref)
-        yield data, units[0]
+        yield data, _response_unit(root, data, ref, files)
 
 
 class _Plan:
@@ -308,7 +314,7 @@ class _Plan:
         self.targets = {}
         for ref in _ids(self.review.get("criteria_refs", []), "review.criteria_refs"):
             path = _path(root, ref, "目标文件")
-            records = json.loads(path.read_text(encoding="utf-8-sig"))
+            records = parse_json(path.read_text(encoding="utf-8-sig"))
             self.targets[ref] = _rows(records.get("targets", []) if isinstance(records, dict) else records, ref)
         self.options = _mapping(self.review.get("final_model", {}), "review.final_model")
         self.variants = _mapping(self.options.get("variants", {}), "review.final_model.variants")
@@ -1001,6 +1007,45 @@ def _table(root, reference, context, where):
         yield fields, selected()
 
 
+def _response_values(root, ref, data, context):
+    values = []
+    with _table(root, ref, context, data.get("unit_where", {})) as (columns, rows):
+        cols = columns[1:] if data.get("unit_join", {}).get("axis") == "columns" else [data["value_column"]]
+        require(cols and set(cols) <= set(columns), "原始记录中缺少登记的实测响应列 " + ref)
+        for _, observation in rows:
+            try:
+                values.extend(csv_number(observation[k]) for k in cols)
+            except (ValueError, TypeError, OverflowError) as error:
+                raise Pending("原始记录缺少可表示的有限数值响应 " + ref) from error
+    return values
+
+
+def _comparable_response_unit(target, unit, selector):
+    """A zero fraction is dimensionless even when the underlying rate is in Hz."""
+    statistic = target["statistic"].strip().casefold()
+    if STATISTICS.get(statistic) == "zero_fraction":
+        rule = selector.get("raw_calculation") or selector
+        return (target["unit"] in FRACTION_UNITS and rule.get("operation") == "zero_fraction"
+                and rule.get("column_unit") == unit)
+    return unit == target["unit"]
+
+
+def _direct_reference(target, values, ids):
+    """Compare a registered direct reference with actual responses at its declared unit."""
+    if len(values) != len(ids) or not values:
+        raise Pending("每个统计单位须有一个响应，多次测量须按事前方法汇总后比较")
+    statistic = target["statistic"].strip().casefold()
+    operation = STATISTICS.get(statistic, statistic)
+    if operation in SCALARS - {"first"}:
+        observed = aggregate(operation, values)
+    elif len(values) == 1 and operation in {"point", "first", "value", "single", "单值", "单点"}:
+        observed = values[0]
+    else:
+        raise Pending("该派生指标缺少可从实测与模型预测复算的登记方法")
+    if not calibration._within(observed, target["criterion"])[0]:
+        raise Pending(f"实测读数 {observed:g} {target['unit']} 与登记的直接参考范围不符，须核实比较依据")
+
+
 def _check_table(root, reference, context, where, columns=(), row_key=()):
     with _table(root, reference, context, where) as (fields, rows):
         require(set(columns).union(row_key) <= set(fields), "实际观测表缺少事前读取列 " + reference)
@@ -1167,7 +1212,12 @@ class _Evidence:
         primary = _path(self.root, ref, "参照原表")
         cited = {r: _path(self.root, r, "目标来源").suffix.lower() for r in files & target_refs}
         tables = {r for r, suffix in cited.items() if suffix in TABLE_DELIMITERS}
-        if primary.suffix.lower() in TABLE_DELIMITERS:
+        if data.get("observations_ref"):
+            observations_ref = data["observations_ref"]
+            require(observations_ref in files and observations_ref in target_refs,
+                    "目标须指向登记并随原始来源保存的实际响应表")
+            tables = {observations_ref} & tables
+        elif primary.suffix.lower() in TABLE_DELIMITERS:
             tables.add(ref)
         if role != "evaluation":
             for table in tables:
@@ -1189,7 +1239,7 @@ class _Evidence:
         # A paper or protocol may identify the source while the target cites its data file.
         # An unreadable observation matrix cannot be replaced by a detached unit list.
         supported = {*TABLE_DELIMITERS, ".md", ".txt", ".pdf"}
-        if not tables or {primary.suffix.lower(), *cited.values()} - supported:
+        if not tables or set(cited.values()) - supported:
             raise Pending("待补实际评价目标引用的可读取观测表或矩阵 " + ref)
         cohort_ids = set(data["observation_ids"])
         for other in self.spec.datasets.values():
@@ -1213,6 +1263,20 @@ class _Evidence:
             if (item.get("origin", "model") == "model" and item.get("run_ids") and item.get("path")
                     and (self.root / item["path"]).resolve() == path):
                 self.dataset(identity)  # Verify the producing run when one is recorded.
+
+    def calibration_response(self, data, target, context, selector):
+        """Declared individual recordings must constrain the fit with their actual numbers."""
+        if data.get("source_class") != "measured_record":
+            return
+        ref = data.get("observations_ref") or data["source_ref"]
+        files = {data["source_ref"], *data.get("files", [])}
+        require(ref in files and ref == target["source_ref"], "校准目标须指向已经登记的实际响应表")
+        unit = _response_unit(self.root, data, ref, files)
+        require(_comparable_response_unit(target, unit, selector), "校准实测响应与目标单位不同 " + ref)
+        ids = _ids(_need(data.get("observation_ids"), "实测校准 observation_ids"), "实测校准 observation_ids")
+        _observed_units(self.root, ref, data, context)
+        values = _response_values(self.root, ref, data, context)
+        _direct_reference(target, values, ids)
 
     def measured_response(self, target, selected, context, run, owner, rule, source):
         """Read the reserved experimental values and verify their independence from the prediction."""
@@ -1253,7 +1317,7 @@ class _Evidence:
                 require(digest not in record["input_sha256"].values() and digest not in record["output_sha256"].values(),
                         "预测或其上游运行读入了留出响应，或该表由运行产生 " + ref)
                 records.extend(read(local(self.root, p["record"])) for p in record["parents"])
-            require(unit == target["unit"], "独立实测响应与直接比较读数的单位不同 " + ref)
+            require(_comparable_response_unit(target, unit, rule), "独立实测响应与直接比较读数的单位不同 " + ref)
             if "dataset_id" in external:
                 require(external["dataset_id"] == data["id"] and external["column"] == data.get("value_column")
                         and external["column_unit"] == unit == original["left"]["column_unit"]
@@ -1266,36 +1330,13 @@ class _Evidence:
                 require(scorer["stage"] == "analysis" and digest in scorer["input_sha256"].values(),
                         "冻结后的误差分析须读取对应的独立实测响应")
                 reference_paths.add(path)
-            with _table(self.root, ref, context, data.get("unit_where", {})) as (columns, rows):
-                cols = columns[1:] if data.get("unit_join", {}).get("axis") == "columns" else [data["value_column"]]
-                require(set(cols) <= set(columns), "原始留出表中缺少登记的实测响应列 " + ref)
-                for _, observation in rows:
-                    try:
-                        values = [float(observation[k]) for k in cols]
-                    except (ValueError, TypeError):
-                        values = []
-                    if not values or not all(map(math.isfinite, values)):
-                        raise Pending("原始留出记录缺少有限数值响应 " + ref)
-                    if not paired_error:
-                        raw_values.extend(values)
-        if raw_values:
-            # Direct reference intervals describe the experimental observation in its original units.
-            # Paired prediction errors were already recomputed from both tables by precision.RecordedUnits.
-            if len(raw_values) != len(reserved_ids):
-                raise Pending("每个独立单位有多次响应，须按事前方法汇总后比较")
-            if reference_paths:
-                return reference_paths  # _claim recomputes prediction minus this exact recorded response.
-            statistic = target["statistic"].strip().casefold()
-            functions = {"mean": statistics.fmean, "median": statistics.median, "min": min, "max": max,
-                         "均值": statistics.fmean, "中位数": statistics.median}
-            if statistic in functions:
-                observed = functions[statistic](raw_values)
-            elif len(raw_values) == 1 and statistic in {"point", "first", "value", "single", "单值", "单点"}:
-                observed = raw_values[0]
-            else:
-                raise Pending("该派生指标缺少可从独立实测与冻结预测复算的登记方法")
-            if not calibration._within(observed, target["criterion"])[0]:
-                raise Pending(f"实测读数 {observed:g} {target['unit']} 与登记的直接参考范围不符，须核实评价依据")
+            values = _response_values(self.root, ref, data, context)
+            if not paired_error:
+                raw_values.extend(values)
+        if raw_values and not reference_paths:
+            _direct_reference(target, raw_values, reserved_ids)
+        # For a signed difference verify_claim recomputes both operands. Paired
+        # errors are separately recomputed from each unit by precision.RecordedUnits.
         return reference_paths
 
     def negative(self, identity):
@@ -1368,7 +1409,7 @@ class _Evidence:
         else:
             _check_table(self.root, relative, context, where, columns, row_key)
 
-    def raw_measurement(self, rule, source, owner, sim_ref, context, reference_paths=(), *, direct_prediction=False):
+    def raw_measurement(self, rule, source, owner, sim_ref, context, reference_paths=()):
         raw = source.get("raw_calculation")
         if raw is None:
             if "raw_calculation" in rule or owner in self.runs.retained_analyses:
@@ -1378,14 +1419,12 @@ class _Evidence:
                 if parent_file not in self.runs.raw_outputs(self.runs.record(sim_ref)):
                     raise Pending("分析采用另一种输出表时，须事前登记对应的原始 raw_calculation")
                 require(parent_file in self.runs.record(owner)["input_sha256"], "分析的实际输入缺少该目标对应的原始观测")
-                if direct_prediction:
-                    from review_project import _csv_statistic
-                    parent_source = dict(source, csv_ref=parent_file)
-                    self.measurement_source(rule, parent_source, sim_ref, context, rule.get("row_key", []))
-                    original = _csv_statistic(self.root, parent_source, {local(self.root, parent_file)})
-                    reported = _csv_statistic(self.root, source, {local(self.root, source["csv_ref"])})
-                    require(math.isclose(original, reported, rel_tol=0, abs_tol=1e-9),
-                            "分析报告的直接预测与冻结模拟原始输出复算值不同 " + parent_file)
+                parent_source = dict(source, csv_ref=parent_file)
+                self.measurement_source(rule, parent_source, sim_ref, context, rule.get("row_key", []))
+                original = csv_statistic(self.root, parent_source, {local(self.root, parent_file)})
+                reported = csv_statistic(self.root, source, {local(self.root, source["csv_ref"])})
+                require(same_readout(original, reported),
+                        "分析报告的直接读数与冻结模拟原始输出复算值不同 " + parent_file)
             return
         expected = rule.get("raw_calculation", rule)
         raw = _mapping(raw, "raw_calculation")
@@ -1444,7 +1483,7 @@ class _Evidence:
                 raise Pending("原预测缺少可核实的同一保留单位及直接原始读数，须按新登记的评价单位生成正式预测")
 
     def comparison(self, acc, binding, row, report, requirement_id):
-        from review_project import _claim
+        from measurements import verify_claim as _claim
         identity, ref = binding["id"], binding["targets_ref"]
         raw = _lookup(self.raw, identity, "实际比较")
         checked = _lookup(self.comparisons, identity, "已复算的比较")
@@ -1500,9 +1539,11 @@ class _Evidence:
         frozen = _rows(self.runs.saved.get("criteria", {}).get(ref, []), "事前目标")
         def evaluate(key):
             target = self.spec.targets[ref][key]
-            require(_lookup(frozen, key, "事前目标") == target, "采用了事后改变的目标 " + key)
+            require(_same_config(_lookup(frozen, key, "事前目标"), target), "采用了事后改变的目标 " + key)
             score = _lookup(scores, key, "本次评分目标")
             label = identity + "/" + key
+            rule = (target["precision"] if target.get("uncertainty_rule") == calibration.UNIT_MEAN_CI95
+                    else binding["selectors"][key])
             if empirical:
                 source_path = (self.root / target["source_ref"].partition("#")[0]).resolve()
                 excluded = calibration.excluded_reference(self.root, target["source_ref"], self.diagnostic_paths)
@@ -1516,6 +1557,8 @@ class _Evidence:
                 for data in selected:
                     if calibration.has_empirical_target(self.root, target, [data]):
                         self.reference(data["id"], binding["context"], role, {target["source_ref"]})
+                        actual_context = dict(binding["context"], condition=binding.get("condition", acc["condition"]))
+                        self.calibration_response(data, target, actual_context, rule)
             observation = _lookup(measurements, key, "实际测量")
             state = score["state"]
             if observation.get("status") != "observed" or state not in {"passed", "unmet"}:
@@ -1535,8 +1578,6 @@ class _Evidence:
             self.runs.use(self.runs.family(owners[0]), condition=binding.get("condition", acc["condition"]))
             context = dict(binding["context"], condition=binding.get("condition", acc["condition"]))
             actual = observation["value"]
-            rule = (target["precision"] if target.get("uncertainty_rule") == calibration.UNIT_MEAN_CI95
-                    else binding["selectors"][key])
             reference_paths = set()
             if self.spec.measured_evaluation and role == "evaluation" and target["required"]:
                 reference_paths = self.measured_response(target, selected, context, run, owners[0], rule, source)
@@ -1548,8 +1589,7 @@ class _Evidence:
             else:
                 rule = binding["selectors"][key]
                 self.measurement_source(rule, source, owners[0], context, _statistical_rows(rule, target["unit"]))
-                self.raw_measurement(rule, source, owners[0], run_ref, context, reference_paths,
-                                     direct_prediction=self.spec.measured_evaluation and role == "evaluation" and target["required"])
+                self.raw_measurement(rule, source, owners[0], run_ref, context, reference_paths)
                 raw_paths = ({local(self.root, p) for p in self.runs.raw_outputs(run)} | reference_paths
                              if "raw_calculation" in source else None)
                 _claim(self.root, dict(source, value=actual, format=".15g", text=format(actual, ".15g"), unit=""), {path}, raw_paths)

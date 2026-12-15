@@ -104,6 +104,20 @@ class ElementChecks(unittest.TestCase):
                 row.update(handling="not_applicable", status="not_applicable", module_ids="", check_refs="", reason="本案例仅为单细胞任务。")
         self.assertTrue(self.run_check()["passed"])
 
+    def test_coverage_cannot_cite_a_check_for_unrelated_modules(self):
+        write_check(self.root, "results/other.json", code=["model/build.py"], data=["results/data.json"],
+                    config="model/config.json", run_ref="results/run.json", run_id="r1", modules=["other"], steps=["build"])
+        self.row("05.01")["check_refs"] = "results/other.json"
+        self.fails("05.01")
+
+    def test_coverage_ambiguous_header_is_rejected(self):
+        self.save()
+        source = self.root / "docs/element_coverage.csv"
+        lines = source.read_text(encoding="utf-8").splitlines()
+        source.write_text("status," + lines[0] + "\n" + "".join("planned," + row + "\n" for row in lines[1:]), encoding="utf-8")
+        result = checker.check(self.root, "docs/element_coverage.csv", "model/module_contracts.json", CHECKLIST, "implemented")
+        self.assertFalse(result["passed"])
+
     def test_missing_detail(self):
         self.rows = [row for row in self.rows if row["item_id"] != "12.07"]
         self.fails("12.07")

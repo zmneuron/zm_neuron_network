@@ -34,8 +34,8 @@ def parts(value):
 
 
 def read_policy(path):
-    policy = json.loads(path.with_name("element-catalog.json").read_text(encoding="utf-8-sig"))
-    if policy.get("schema_version") != 1 or not present(policy.get("catalog_version")):
+    policy = read(path.with_name("element-catalog.json"))
+    if type(policy.get("schema_version")) is not int or policy["schema_version"] != 1 or not present(policy.get("catalog_version")):
         raise ValueError("Invalid element catalog version")
     if hashlib.sha256(path.read_bytes()).hexdigest() != policy.get("source_sha256"):
         raise ValueError("Checklist changed; explicitly update the catalog while preserving existing item IDs")
@@ -118,12 +118,12 @@ def check(project, coverage, modules_path, checklist, phase, source_checklist=No
         if review.errors:
             return report
         with coverage_path.open(encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            review.require(FIELDS.issubset(reader.fieldnames or []), "coverage: required columns are missing")
+            reader = csv.DictReader(handle, strict=True)
+            header = reader.fieldnames or []
+            review.require(len(header) == len(set(header)) and FIELDS.issubset(header),
+                           "coverage: required columns are missing or duplicated")
             rows = list(reader)
-        registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(registry, dict):
-            raise ValueError("module registry must be an object")
+        registry = read(registry_path)
         review.require(registry.get("catalog_version") == policy["catalog_version"], "Module registry uses another catalog version")
         scope = registry.get("model_scope")
         review.require(scope in {"network", "population_network", "single_cell"}, "model_scope: choose network, population_network or single_cell")
@@ -137,7 +137,7 @@ def check(project, coverage, modules_path, checklist, phase, source_checklist=No
         if not isinstance(modules, list) or not modules:
             raise ValueError("modules: at least one active module is required")
         if plan is None and (review.project / "docs/task_plan.json").is_file():
-            plan = read(review.project / "docs/task_plan.json")
+            plan = read(local(review.project, "docs/task_plan.json"))
         plan = plan or {}
         options = plan.get("review", {})
         output_review = report["module_outputs"] = {"status": "not_checked", "observations": {}, "rejected": {}, "missing": []}
@@ -261,6 +261,7 @@ def check(project, coverage, modules_path, checklist, phase, source_checklist=No
                 review.require(present(row["reason"]), f"{item}: missing reason for {handling}")
             review.path(row["spec_ref"], f"{item} spec_ref")
             mids = parts(row["module_ids"])
+            review.require(len(mids) == len(set(mids)), f"{item}: duplicate linked module")
             linked.update(mids)
             review.require(all(mid in seen_modules for mid in mids), f"{item}: references an unknown module")
             inactive = handling == "not_applicable"
@@ -276,12 +277,20 @@ def check(project, coverage, modules_path, checklist, phase, source_checklist=No
                     review.require(status in expected, f"{item}: applicable item remains incomplete")
             review.refs(parts(row["check_refs"]), f"{item} check_refs", True, implemented and not inactive)
             if implemented and not inactive:
+                checked_modules = set()
                 for ref in parts(row["check_refs"]):
-                    checked_record(ref)
+                    check, _ = checked_record(ref)
+                    if check is not None:
+                        checked_modules.update(check["module_ids"])
+                        if plan.get("model_version"):
+                            review.require(check["model_version"] == plan["model_version"],
+                                           f"{item}: check uses another model version")
+                missing = set(mids) - checked_modules
+                review.require(not missing, f"{item}: checks omit linked modules: {', '.join(sorted(missing))}")
         review.require(seen == set(catalog), "coverage: items are missing or unknown: " + ", ".join(sorted(seen ^ set(catalog))))
         review.require(seen_modules.issubset(linked), "modules are unlinked to checklist: " + ", ".join(sorted(seen_modules - linked)))
         report.update({"covered_items": len(seen & set(catalog)), "modules": len(seen_modules), "model_scope": scope})
-    except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError, csv.Error) as exc:
         review.errors.append(f"cannot complete checks: {exc}")
     report["passed"] = not review.errors
     return report

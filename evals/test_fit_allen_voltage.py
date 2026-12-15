@@ -1,3 +1,7 @@
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
 import unittest
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -5,10 +9,32 @@ from unittest.mock import patch
 import numpy as np
 
 import fit_allen_joint_grid as joint_grid
+import fit_allen_voltage as voltage
 from fit_allen_voltage import BINS_MS, Sweep, evaluate, fit
 
 
 class VoltageFitTests(unittest.TestCase):
+    def test_hdf5_is_needed_only_for_reading_a_verified_recording(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"h5py": None}):
+            path = Path(folder) / "small-test-file.nwb"
+            path.write_bytes(b"synthetic test")
+            with self.assertRaisesRegex(ValueError, "original Allen"):
+                with voltage.open_specimen(path):
+                    self.fail("An unrelated file cannot be used")
+            with patch.object(voltage, "FILE_SHA256", hashlib.sha256(path.read_bytes()).hexdigest()):
+                with self.assertRaisesRegex(ModuleNotFoundError, "NWB.*h5py"):
+                    with voltage.open_specimen(path):
+                        self.fail("A file reader is necessary for this step")
+
+    def test_existing_figure_is_preserved_before_loading_plotting_tools(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"matplotlib": None}):
+            path = Path(folder) / "voltage.png"
+            path.write_bytes(b"existing figure")
+            for target in (path, path.with_suffix("")):
+                with self.assertRaises(FileExistsError):
+                    voltage.plot_comparison(None, {}, target)
+            self.assertEqual(path.read_bytes(), b"existing figure")
+
     def test_recover_known_rc_from_sampled_voltages(self):
         fs = 20_000
         t_ms = 1000 * np.arange(fs) / fs

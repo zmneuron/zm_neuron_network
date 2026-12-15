@@ -172,6 +172,16 @@ class FigureReadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "研究的图文"):
             self.check()
 
+    def test_paper_figure_number_must_be_complete_and_in_the_correct_record(self):
+        self.paper["panel"] = "Fig. 5"
+        for text in ("Mooney 等（2019） Fig. 50 刺激前后的心率 同一刺激条件可对照心率恢复过程",
+                     "Mooney 等（2019） Fig. 5\n\n第二篇（2021） Fig. 7 刺激前后的心率 同一刺激条件可对照心率恢复过程",
+                     "~~~\nMooney 等（2019） Fig. 5 刺激前后的心率 同一刺激条件可对照心率恢复过程\n~~~"):
+            with self.subTest(text=text):
+                self.design.write_text("# 参考设计\n\n" + text, encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "同一条阅读记录"):
+                    self.check()
+
     def test_existing_figure_plan_row_can_supply_the_result_reference_without_copying_it(self):
         self.figures["comparison"].pop("literature_figure")
         self.assertEqual(self.check()["checked_figures"], ["comparison", "model"])

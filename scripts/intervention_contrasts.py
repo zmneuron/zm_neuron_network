@@ -2,21 +2,18 @@
 from __future__ import annotations
 
 import csv
-import math
 from pathlib import Path
 
 from check_records import local, require, verify_run
-from paired_readout import paired_summary
+from paired_readout import _finite_number, paired_summary
 
 
 BASE_COLUMNS = {"unit_id", "arm", "background_id", "window_id", "schedule_id", "delivered"}
+ACTION_COLUMNS = BASE_COLUMNS | {"count", "update_enabled", "update_delta"}
 
 
 def number(value):
-    require(not isinstance(value, bool), "Expected a finite numerical observation")
-    result = float(value)
-    require(math.isfinite(result), "Non-finite intervention observation")
-    return result
+    return _finite_number(value)
 
 
 def text(value, name):
@@ -44,7 +41,8 @@ def load_table(root, source, version, cache):
         with table.open(encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f, strict=True)
             header = reader.fieldnames or []
-            require(len(set(header)) == len(header), "Duplicate intervention CSV fields")
+            require(all(k.strip() for k in header) and len(set(header)) == len(header),
+                    "Blank or duplicate intervention CSV fields")
             records = list(reader)
         require(all(None not in r and None not in r.values() for r in records), "Malformed intervention CSV")
         cache[key] = set(header), records
@@ -101,24 +99,25 @@ def assess(root, spec, claim, version, cache):
         arms.add("update_off")
     endpoint = text(claim.get("column"), "endpoint column")
     unit = text(claim.get("unit"), "endpoint unit")
-    require(endpoint not in fields, "Endpoint reuses a pairing or delivered-action field")
+    require(endpoint not in ACTION_COLUMNS, "Endpoint reuses a pairing or delivered-action field")
     direction = claim["direction"]
     require(direction in ("higher", "lower"), "Specify a higher or lower endpoint")
     minimum = number(claim.get("minimum_effect", 0))
     require(minimum >= 0, "Minimum effect must be nonnegative")
     where = claim.get("where", {})
-    require(isinstance(where, dict) and not (set(where) & (fields | {endpoint})),
+    require(isinstance(where, dict) and not (set(where) & (ACTION_COLUMNS | {endpoint})),
             "Only filter experimental strata, not required arms, paired units or outcomes")
     others = claim.get("other_arms", [])
-    require(isinstance(others, list) and all(isinstance(x, str) and x.strip() for x in others)
-            and not (set(others) & arms), "Additional arms cannot replace required controls")
+    require(isinstance(others, list) and all(isinstance(x, str) and x.strip() == x and x for x in others)
+            and len(set(others)) == len(others) and not (set(others) & arms),
+            "Additional arms cannot replace required controls")
     header, rows = load_table(root, source, version, cache)
     require(header >= fields | {endpoint} | set(where), "Missing intervention CSV fields")
     groups = {u: {} for u in units}
     for row in rows:
         if not all(row[k] == str(v) for k, v in where.items()):
             continue
-        uid, arm = row["unit_id"].strip(), row["arm"]
+        uid, arm = row["unit_id"].strip(), row["arm"].strip()
         if arm in others:
             continue
         require(uid in groups, f"Undeclared unit in comparison: {uid}")

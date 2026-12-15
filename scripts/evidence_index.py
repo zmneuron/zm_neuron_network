@@ -11,6 +11,8 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from check_records import parse_json, read
+
 DEFAULT = Path(__file__).resolve().parents[1] / "references" / "index"
 TABLES = {
     "papers": "id title authors doi date status kinds url source use data_status tags",
@@ -38,6 +40,8 @@ RESOURCES = {
     "waveform",
 }
 MISSING = {"未报告", "未核实", "不适用", "未知", ""}
+PREFIX = {"papers": "p_", "results": "o_", "resources": "r_"}
+VOCAB_FIELDS = ("id", "dimension", "zh", "en", "aliases")
 DIMENSIONS = {
     "scale": "尺度",
     "method": "模型与方法",
@@ -81,13 +85,31 @@ def paper_collection(row, period):
     return "window_model" if set(row["kinds"]) & {"model", "theory"} else "window_support"
 
 
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def text_list(value):
+    return isinstance(value, list) and bool(value) and all(map(text, value))
+
+
+def day(value):
+    """Only complete, sortable calendar dates belong in the publication window."""
+    if not text(value) or date.fromisoformat(value).isoformat() != value:
+        raise ValueError(f"日期须为 YYYY-MM-DD，收到 {value!r}")
+    return value
+
+
 def read_lines(path):
     with path.open(encoding="utf-8-sig") as f:
         rows = []
         for n, line in enumerate(f, 1):
             if line.strip():
                 try:
-                    rows.append(json.loads(line))
+                    row = parse_json(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("每行应为一个 JSON 对象")
+                    rows.append(row)
                 except ValueError as exc:
                     raise ValueError(f"{path.name}:{n} {exc}") from exc
         return rows
@@ -95,21 +117,24 @@ def read_lines(path):
 
 def read_catalog(root):
     with (root / "vocabulary.tsv").open(encoding="utf-8-sig", newline="") as f:
-        vocab = list(csv.DictReader(f, delimiter="\t"))
+        reader = csv.DictReader(f, delimiter="\t")
+        if sorted(reader.fieldnames or []) != sorted(VOCAB_FIELDS):
+            raise ValueError("词表列须为 " + ", ".join(VOCAB_FIELDS))
+        vocab = list(reader)
     data = {name: read_lines(root / (name + ".jsonl")) for name in TABLES}
     return data, vocab
 
 
 def audit_searches(root):
-    period = json.loads((root / "period.json").read_text(encoding="utf-8-sig"))
-    start, end, last = (date.fromisoformat(period[k]) for k in ("start", "end", "last_search"))
+    period = read(root / "period.json")
+    start, end, last = (day(period[k]) for k in ("start", "end", "last_search"))
     if start > end or last < end:
         raise ValueError("检索窗口或最近检索日期无效")
     query_ids = set()
     for path in (root / "batches").glob("*-searches.jsonl"):
         for row in read_lines(path):
             if not all(
-                row.get(k)
+                text(row.get(k))
                 for k in (
                     "id",
                     "platform",
@@ -124,34 +149,52 @@ def audit_searches(root):
                 )
             ):
                 raise ValueError(f"{path.name} 缺少检索范围、出处或结果")
-            if row["id"] in query_ids or not valid_url(row["url"]) or date.fromisoformat(row["date"]) > last:
+            if row["id"] in query_ids or not valid_url(row["url"]) or day(row["date"]) > last:
                 raise ValueError(f"检索标识重复、日期或链接无效 {row['id']}")
+            cells = row.get("cells", [])
+            if not isinstance(cells, list) or not all(text_list(pair) and len(pair) == 2 for pair in cells):
+                raise ValueError(f"检索覆盖项须由两个条件组成 {row['id']}")
             query_ids.add(row["id"])
     gap_ids = set()
     for gap in read_lines(root / "gaps.jsonl"):
-        if not all(gap.get(k) for k in ("id", "status", "conditions", "keywords", "date", "next")):
+        if (not all(text(gap.get(k)) for k in ("id", "status", "conditions", "date", "next"))
+                or not (text(gap.get("keywords")) or text_list(gap.get("keywords")))
+                or not text_list(gap.get("search_ids"))):
             raise ValueError("待补条件缺少字段")
         if (
             gap["id"] in gap_ids
             or set(gap.get("search_ids", [])) - query_ids
-            or date.fromisoformat(gap["date"]) > last
+            or day(gap["date"]) > last
         ):
             raise ValueError(f"待补条件的标识或检索来源有误 {gap['id']}")
         gap_ids.add(gap["id"])
 
 
 def norm(s):
-    return unicodedata.normalize("NFKC", str(s)).casefold().replace("–", "-").replace("—", "-").strip()
+    return unicodedata.normalize("NFKC", str(s)).casefold().replace("–", "-").replace("—", "-").replace("−", "-").strip()
 
 
 def doi_key(s):
     s = norm(s)
-    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", s)
+    if re.match(r"^https?://(?:dx\.)?doi\.org/", s):
+        return urlsplit(s).path.lstrip("/")
+    return re.sub(r"^doi:\s*", "", s)
 
 
 def valid_url(s):
-    p = urlsplit(str(s))
-    return p.scheme in ("http", "https") and bool(p.netloc) and not p.username and not p.password
+    if not text(s) or any(c.isspace() for c in s) or "\\" in s:
+        return False
+    try:
+        p = urlsplit(s)
+        return (p.scheme in ("http", "https") and bool(p.hostname) and p.username is None
+                and (p.port is None or p.port > 0))
+    except ValueError:
+        return False
+
+
+def check_id(table, key):
+    if not text(key) or not re.fullmatch(PREFIX[table] + r"[a-z0-9_]+", key):
+        raise ValueError(f"{table} 记录 ID 无效 {key}")
 
 
 def identifiers(table, row):
@@ -168,6 +211,8 @@ def identifiers(table, row):
             values = [f"{k}:{v}" for k, v in values.items()]
         elif isinstance(values, str):
             values = [values]
+        if not isinstance(values, list) or values and not text_list(values):
+            raise ValueError("论文标识应为文字、文字列表或编号映射")
         fields = [*values, *(f"{k}:{row[k]}" for k in ("pmid", "arxiv") if row.get(k))]
         for v in [*fields, row.get("url", ""), row.get("source", "")]:
             v = norm(v)
@@ -182,13 +227,26 @@ def identifiers(table, row):
             if m:
                 keys.append(("arxiv", m.group(1)))
         for v in fields:
-            if ":" in str(v):
+            if re.match(r"^(?:doi\s*:|https?://(?:dx\.)?doi\.org/|10\.\d+/)", norm(v)):
+                keys.append(("doi", doi_key(v)))
+            elif ":" in str(v):
                 keys.append(("paper_id", norm(v)))
+        if not known("doi") and re.match(r"^https?://(?:dx\.)?doi\.org/", norm(row.get("url", ""))):
+            keys.append(("doi", doi_key(row["url"])))
+        if any(len({value for kind, value in keys if kind == category}) > 1
+               for category in ("doi", "pmid", "arxiv")):
+            raise ValueError(f"同一论文的标识互相矛盾 {row.get('id')}")
+        if any(kind == "doi" and not re.fullmatch(r"10\.\d{4,9}/\S+", value) for kind, value in keys):
+            raise ValueError(f"DOI 无效 {row.get('id')}")
         return list(dict.fromkeys(keys))
     if table == "resources" and known("version"):
-        accession = known("accession") or known("url")
-        if accession:
-            return [("resource", norm(accession).rstrip("/"), norm(row["version"]))]
+        if known("accession"):
+            return [("resource", norm(row["accession"]).rstrip("/"), norm(row["version"]))]
+        if known("url"):
+            # Unnumbered resources may differ only by a case-sensitive archive path.
+            p = urlsplit(row["url"])
+            return [("resource_url", p.scheme, p.netloc.casefold(), p.path.rstrip("/"), p.query,
+                     p.fragment, norm(row["version"]))]
     if table == "results":
         parent = known("paper") or known("resource")
         fields = (
@@ -196,6 +254,8 @@ def identifiers(table, row):
             "origin",
             "species",
             "anatomy",
+            "preparation",
+            "state",
             "protocol",
             "control",
             "metric",
@@ -209,8 +269,10 @@ def identifiers(table, row):
 
 def validate(data, vocab):
     defs = {r["id"]: r for r in vocab}
-    if len(defs) != len(vocab) or any(
-        r["dimension"] not in DIMENSIONS or not all(r.get(k) for k in ("id", "zh", "en")) for r in vocab
+    if not vocab or len({norm(key) for key in defs}) != len(vocab) or any(
+        set(r) != set(VOCAB_FIELDS) or r["dimension"] not in DIMENSIONS
+        or not all(text(r.get(k)) for k in ("id", "zh", "en")) or not isinstance(r["aliases"], str)
+        for r in vocab
     ):
         raise ValueError("词表 ID 重复、维度未知或缺少中英文名称")
     ids = {}
@@ -219,10 +281,19 @@ def validate(data, vocab):
     edges = set()
     for table, fields in TABLES.items():
         for row in data[table]:
-            key = row.get("id") or str((row.get("from"), row.get("to"), row.get("relation")))
+            key = row.get("id") if table != "links" else str((row.get("from"), row.get("to"), row.get("relation")))
             for col in fields.split():
-                if col not in row or row[col] is None or (isinstance(row[col], str) and not row[col].strip()):
-                    raise ValueError(f"{table}/{key} 缺 {col}")
+                value = row.get(col)
+                if col in {"tags", "kinds"}:
+                    valid = text_list(value) and len(value) == len(set(value))
+                elif col == "authors":
+                    valid = text(value) or text_list(value)
+                elif col == "value":
+                    valid = text(value) or type(value) in (float, int)
+                else:
+                    valid = text(value)
+                if not valid:
+                    raise ValueError(f"{table}/{key} 缺少或无效的 {col}")
             if not valid_url(row["source"]) or ("url" in row and not valid_url(row["url"])):
                 raise ValueError(f"{key} 需要公开的来源页")
             if table == "links":
@@ -231,21 +302,12 @@ def validate(data, vocab):
                     raise ValueError(f"重复或自指的关联 {edge}")
                 edges.add(edge)
                 continue
-            if (
-                not re.fullmatch(
-                    {"papers": "p_", "results": "o_", "resources": "r_"}[table] + r"[a-z0-9_]+", key
-                )
-                or key in ids
-            ):
-                raise ValueError(f"记录 ID 无效或重复 {key}")
+            check_id(table, key)
+            if key in ids:
+                raise ValueError(f"记录 ID 重复 {key}")
             ids[key] = row
-            if (
-                not isinstance(row["tags"], list)
-                or not row["tags"]
-                or len(set(row["tags"])) != len(row["tags"])
-                or set(row["tags"]) - set(defs)
-            ):
-                raise ValueError(f"{key} 标签缺失、重复或未定义 {set(row['tags'])-set(defs)}")
+            if set(row["tags"]) - defs.keys():
+                raise ValueError(f"{key} 标签未定义 {set(row['tags'])-defs.keys()}")
             if table == "papers":
                 papers.add(key)
                 if (
@@ -263,18 +325,14 @@ def validate(data, vocab):
                 }:
                     raise ValueError(f"{key} 数据状态无效")
                 if row["date"] not in MISSING:
-                    date.fromisoformat(row["date"])
-                if row["doi"] not in MISSING:
-                    doi = doi_key(row["doi"])
-                    if not doi.startswith("10.") or "/" not in doi:
-                        raise ValueError(f"{key} DOI 无效")
+                    day(row["date"])
             elif table == "results":
                 if row["origin"] not in ORIGINS:
                     raise ValueError(f"{key} 结果来源无效")
             else:
                 if row["kind"] not in RESOURCES or row["access"] not in ACCESS:
                     raise ValueError(f"{key} 资源类型或访问条件无效")
-                date.fromisoformat(row["checked"])
+                day(row["checked"])
             for identity in identifiers(table, row):
                 if identity in identities:
                     raise ValueError(f"同一标识和版本重复 {key} / {identities[identity]}")
@@ -291,28 +349,50 @@ def validate(data, vocab):
 
 
 def aliases(row):
-    return {norm(s) for s in [row["id"], row["zh"], row["en"], *row["aliases"].split(";")] if s}
+    return {norm(s) for s in [row["id"], row["zh"], row["en"], *row["aliases"].split(";")] if text(s)}
+
+
+# The vocabulary groups subregions, stages and model variants. Preserve a
+# narrower request as a text constraint as well as the broad tag in search.
+SPECIFIC_ALIASES = {"ca1", "ca3", "lif", "glif", "adex", "rem", "nrem", "stdp", "epsc", "ipsc",
+                    "视觉刺激", "听觉刺激"}
+MEASURED = re.compile(r"实测|实验记录|(?<![a-z0-9_])(?:empirical|measured)(?![a-z0-9_])")
+NUMBER = r"(?:[+-]\s*)?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?"
+QUANTITY = re.compile(
+    rf"(?<![\d.+-]){NUMBER}(?:\s*-\s*{NUMBER})?\s*(?:小时|分钟|毫秒|秒钟|秒|khz|hz|ms|pa|na|mv|min|s)(?![a-z0-9])"
+)
 
 
 def parse_question(text, vocab):
     text = norm(text)
     found = set()
     covered = [False] * len(text)
+    candidates = []
     for row in vocab:
+        names = {norm(row[k]) for k in ("id", "zh", "en")}
         for a in aliases(row):
             pattern = re.escape(a)
             if not re.search(r"[\u3400-\u9fff]", a):
                 pattern = r"(?<![a-z0-9_])" + pattern + r"(?![a-z0-9_])"
             for match in re.finditer(pattern, text):
-                found.add(row["id"])
-                covered[match.start() : match.end()] = [True] * len(match.group())
+                candidates.append((-len(a), a not in names, match.start(), match.end(), row["id"]))
+    # Do not turn a phrase such as 离体组织 into two mandatory preparations
+    # (ex vivo, in vitro) because one term is a prefix of the other.
+    specific = []
+    for _, _, start, end, tag in sorted(candidates):
+        if not any(covered[start:end]):
+            found.add(tag)
+            covered[start:end] = [True] * (end - start)
+            if text[start:end] in SPECIFIC_ALIASES:
+                specific.append(text[start:end])
     remainder = "".join(" " if used else char for char, used in zip(text, covered))
-    filler = r"寻找|查找|搜索|请问|比较|可用于|约束|条件下|状态下|状态|实测数据|实测记录|实验记录|相关记录|的记录|实测|记录|是否|哪些|可|与|及|和|的|、|，|。|[？?]"
+    filler = r"寻找|查找|搜索|请问|比较|可用于|约束|条件下|状态下|状态|实测数据|实测记录|实验记录|相关记录|的记录|实测|记录|是否|哪些|时的|可|与|及|和|的|、|，|。|[？?]"
     remainder = re.sub(filler, " ", remainder)
-    quantity = r"\d+(?:\.\d+)?\s*(?:小时|分钟|毫秒|秒钟|秒|khz|hz|ms|pa|na|mv|min|s)\b"
+    if MEASURED.search(text):
+        remainder = re.sub(r"\b(?:recordings?|data)\b", " ", remainder)
     terms = [
         t
-        for t in re.findall(quantity + r"|[a-z0-9][a-z0-9./:_-]*|[\u3400-\u9fff]+", remainder)
+        for t in re.findall(QUANTITY.pattern + "|" + NUMBER + r"(?![a-z0-9./:_-])|[a-z0-9][a-z0-9./:_-]*|[\u3400-\u9fff]+", remainder)
         if t
         not in {
             "find",
@@ -329,11 +409,23 @@ def parse_question(text, vocab):
             "measured",
         }
     ]
-    return found, terms
+    return found, list(dict.fromkeys([*specific, *terms]))
 
 
 def infer(text, vocab):
     return parse_question(text, vocab)[0]
+
+
+def quantity_key(value):
+    return "".join(value.split()).lstrip("+")
+
+
+def term_pattern(term):
+    if re.fullmatch(NUMBER, term):
+        return re.compile(r"(?<![a-z0-9.+-])" + re.escape(term) + r"(?![a-z0-9]|\.\d)")
+    if re.fullmatch(r"[a-z0-9]+", term):
+        return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+    return re.compile(re.escape(term))
 
 
 def related(row, data, ids):
@@ -373,16 +465,28 @@ def related(row, data, ids):
 
 def query(data, vocab, ids, question, tags, table, near):
     wanted = set()
+    inferred, terms = parse_question(question, vocab) if question else (set(), [])
     for token in tags:
-        matches = {r["id"] for r in vocab if norm(token) in aliases(r)}
+        key = norm(token)
+        matches = {r["id"] for r in vocab if key in {norm(r[k]) for k in ("id", "zh", "en")}}
+        if not matches:
+            matches = {r["id"] for r in vocab if key in aliases(r)}
         if len(matches) != 1:
             raise ValueError(f"标签不存在或有歧义 {token}，请使用 vocabulary.tsv 中的 id")
         wanted.update(matches)
-    inferred, terms = parse_question(question, vocab) if question else (set(), [])
+        if key in SPECIFIC_ALIASES and key not in terms:
+            terms.append(key)
     wanted.update(inferred)
-    measured_only = bool(re.search(r"实测|实验记录|\b(?:empirical|measured) recordings?\b", norm(question)))
+    measured_only = bool(MEASURED.search(norm(question)))
+    quantities = {term: quantity_key(term) for term in terms if QUANTITY.fullmatch(term)}
+    patterns = {term: term_pattern(term) for term in terms if term not in quantities}
     empirical = {"measured_here", "cited_measurement", "published_aggregate"}
     empirical_papers = {r["paper"] for r in data["results"] if r["origin"] in empirical}
+    families = {}
+    for name in ("results", "resources"):
+        for row in data[name]:
+            if row["family"] not in MISSING:
+                families.setdefault(row["family"], []).append(row["id"])
     output = []
     for name in ("papers", "results", "resources") if table == "all" else (table,):
         for row in data[name]:
@@ -413,30 +517,17 @@ def query(data, vocab, ids, question, tags, table, near):
                 )
             )
 
-            def present(term):
-                if re.match(r"^\d+(?:\.\d+)?\s*[a-z\u3400-\u9fff]", term):
-                    pattern = re.sub(
-                        r"(?<=\d)\s*(?=[a-z\u3400-\u9fff])", lambda _: r"\s*", term.replace(".", r"\.")
-                    )
-                    return bool(re.search(r"(?<![\d.])" + pattern + r"(?![a-z0-9])", searchable))
-                if re.fullmatch(r"[a-z0-9]+", term):
-                    return bool(re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", searchable))
-                return term in searchable
-
-            missing_text = [term for term in terms if not present(term)]
+            missing_text = [term for term, pattern in patterns.items() if not pattern.search(searchable)]
+            if quantities:
+                present = {quantity_key(token) for token in QUANTITY.findall(searchable)}
+                missing_text.extend(term for term, key in quantities.items() if key not in present)
             if not near and (missing or missing_text):
                 continue
-            if near and not hit and len(missing_text) == len(terms):
+            if near and (wanted or terms) and not hit and len(missing_text) == len(terms):
                 continue
             if question and not wanted and not terms and not measured_only:
                 continue
-            family = row.get("family")
-            same = [
-                r["id"]
-                for k in ("results", "resources")
-                for r in data[k]
-                if family not in MISSING and family == r.get("family") and r["id"] != row["id"]
-            ]
+            same = [key for key in families.get(row.get("family"), []) if key != row["id"]]
             output.append(
                 {
                     "type": name,
@@ -468,7 +559,7 @@ def render(root, data, vocab):
     out = {}
     rows = [(n, r) for n in ("papers", "results", "resources") for r in data[n]]
     defs = {r["id"]: r for r in vocab}
-    period = json.loads((root / "period.json").read_text(encoding="utf-8-sig"))
+    period = read(root / "period.json")
     lines = [
         "# 逐条查看资料",
         "",
@@ -616,19 +707,67 @@ def render(root, data, vocab):
     return {p: s.rstrip() + "\n" for p, s in out.items()}
 
 
-def prepare(root, data, vocab, patch, output):
-    """Build a complete import in a new sibling directory; the input index is read-only."""
-    import shutil
-    import tempfile
+def merge_fields(table, old, item):
+    """Preserve the published identity and record corrections with their source."""
+    submitted = item["id"]
+    changes = item.pop("replace_fields", [])
+    note = item.pop("change_note", None)
+    if not isinstance(changes, list) or changes and (
+        not text_list(changes) or set(changes) - item.keys() or len(changes) != len(set(changes))
+    ):
+        raise ValueError(f"{submitted} 的 replace_fields 须列出本次实际提供的字段")
+    if (changes or note is not None) and (old is None or not text(note) or not valid_url(item.get("source"))):
+        raise ValueError(f"{submitted} 修改既有事实须给 change_note 和 source")
+    if old is None:
+        return item
+    protected = {"papers": {"doi"}, "resources": {"accession", "version"}, "results": set()}[table]
+    for field, value in item.items():
+        previous = old.get(field)
+        if field == "id" or (previous == value and type(previous) is type(value)):
+            continue
+        if field in protected and previous not in MISSING:
+            canonical = doi_key if field == "doi" else norm
+            if canonical(value) != canonical(previous):
+                raise ValueError(f"已发布 ID 的来源或版本改变 {submitted}/{field}，新版本请另建条目")
+            continue
+        if field in {"tags", "kinds"}:
+            if not text_list(value) or len(set(value)) != len(value):
+                raise ValueError(f"{submitted}/{field} 必须为非空且不重复的文字列表")
+            old[field] = list(dict.fromkeys([*old.get(field, []), *value]))
+            continue
+        if field == "source" and note and field not in changes:
+            # A correction may cite a different paper without replacing the original source.
+            continue
+        if field == "amendments":
+            raise ValueError(f"{submitted} 不能改写已记录的更正历史")
+        unknown = previous is None or (
+            isinstance(previous, str) and previous in MISSING | {"unchecked", "not_located"}
+        )
+        if not unknown and field not in changes:
+            raise ValueError(f"{submitted}/{field} 已有不同内容。核对后在 replace_fields 中指定")
+        old[field] = value
+    if note:
+        amendment = {"note": note, "source": item["source"]}
+        if amendment not in old.setdefault("amendments", []):
+            old["amendments"].append(amendment)
+    return old
+
+
+def merge_tables(data, vocab, patch):
+    """Resolve aliases before linking results. No files are written here."""
     from copy import deepcopy
 
     extra = set(patch) - set(TABLES) - {"vocabulary", "searches", "gaps"}
     if extra:
         raise ValueError("未识别的导入字段 " + ", ".join(sorted(extra)))
+    for name, rows in patch.items():
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError(f"{name} 应为由记录对象组成的数组")
     updated = deepcopy(data)
     terms = {r["id"]: dict(r) for r in vocab}
     aliases_by_id = {}
     for term in patch.get("vocabulary", []):
+        term = {"aliases": "", **term}
         key = term["id"]
         if key in terms and terms[key] != term:
             raise ValueError(f"词表已有不同定义 {key}，请先合并词义")
@@ -639,64 +778,31 @@ def prepare(root, data, vocab, patch, output):
         for item in patch.get(table, []):
             item = dict(item)
             submitted = item["id"]
+            check_id(table, submitted)
             if "paper" in item:
                 item["paper"] = aliases_by_id.get(item["paper"], item["paper"])
             if "resource" in item:
                 item["resource"] = aliases_by_id.get(item["resource"], item["resource"])
-            previous_by_id = by_id.get(submitted)
+            previous_by_id = by_id.get(aliases_by_id.get(submitted, submitted))
             known_keys = identifiers(table, {**(previous_by_id or {}), **item})
             matches = {by_identity[k]["id"] for k in known_keys if k in by_identity}
             if previous_by_id:
-                matches.add(submitted)
+                matches.add(previous_by_id["id"])
             if len(matches) > 1:
                 raise ValueError(f"ID 和来源标识分别指向不同记录 {submitted}")
             old = by_id[next(iter(matches))] if matches else None
-            if old:
-                protected = (
-                    ("doi",)
-                    if table == "papers"
-                    else ("accession", "version") if table == "resources" else ()
-                )
-                for field in protected:
-                    if field not in item or field not in old or old[field] in MISSING:
-                        continue
-                    canonical = doi_key if field == "doi" else norm
-                    if canonical(item[field]) != canonical(old[field]):
-                        raise ValueError(f"已发布 ID 的来源或版本改变 {submitted}/{field}，新版本请另建条目")
-                    item[field] = old[field]
-            if old:
-                aliases_by_id[submitted] = old["id"]
-            changes = set(item.pop("replace_fields", []))
-            note = item.pop("change_note", None)
-            if changes and (not note or not valid_url(item.get("source", ""))):
-                raise ValueError(f"{submitted} 修改既有事实须给 change_note 和 source")
+            old_keys = identifiers(table, old) if old else []
+            merged = merge_fields(table, old, item)
+            aliases_by_id[submitted] = merged["id"]
             if old is None:
-                updated[table].append(item)
-                by_id[submitted] = item
-                for key in identifiers(table, item):
-                    by_identity[key] = item
-                continue
-            for field, value in item.items():
-                if field in {"id", "doi"} and field in old and old[field] not in MISSING:
-                    continue
-                if field in {"tags", "kinds"}:
-                    old[field] = list(dict.fromkeys([*old.get(field, []), *value]))
-                    continue
-                previous = old.get(field)
-                if previous == value:
-                    continue
-                unknown = not previous or (
-                    isinstance(previous, str) and previous in MISSING | {"unchecked", "not_located"}
-                )
-                if not unknown and field not in changes:
-                    raise ValueError(f"{submitted}/{field} 已有不同内容。核对后在 replace_fields 中指定")
-                old[field] = value
-            if note:
-                amendment = {"note": note, "source": item["source"]}
-                if amendment not in old.setdefault("amendments", []):
-                    old["amendments"].append(amendment)
-            for key in identifiers(table, old):
-                by_identity[key] = old
+                updated[table].append(merged)
+                by_id[submitted] = merged
+            for key in old_keys:
+                by_identity.pop(key, None)
+            for key in identifiers(table, merged):
+                if key in by_identity:
+                    raise ValueError(f"合并后来源标识与另一条记录冲突 {submitted}")
+                by_identity[key] = merged
     by_edge = {(e["from"], e["to"], e["relation"]): e for e in updated["links"]}
     for incoming in patch.get("links", []):
         e = dict(incoming)
@@ -711,6 +817,16 @@ def prepare(root, data, vocab, patch, output):
             by_edge[key] = e
     vocab = list(terms.values())
     validate(updated, vocab)
+    return updated, vocab
+
+
+def prepare(root, data, vocab, patch, output):
+    """Build a complete import in a new sibling directory; the input index is read-only."""
+    import shutil
+    import tempfile
+
+    audit_searches(root)
+    updated, vocab = merge_tables(data, vocab, patch)
     output = output.resolve()
     root = root.resolve()
     if output.exists() or output.is_relative_to(root):
@@ -726,7 +842,7 @@ def prepare(root, data, vocab, patch, output):
         with (work / "vocabulary.tsv").open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(
                 stream,
-                fieldnames=["id", "dimension", "zh", "en", "aliases"],
+                fieldnames=VOCAB_FIELDS,
                 delimiter="\t",
                 lineterminator="\n",
             )
@@ -738,22 +854,24 @@ def prepare(root, data, vocab, patch, output):
                 stored.update({r["id"]: r for r in read_lines(path)})
             dates = []
             for row in patch.get("searches", []):
-                day = date.fromisoformat(row["date"]).isoformat()
-                dates.append(day)
+                search_day = day(row["date"])
+                dates.append(search_day)
                 if row["id"] in stored:
                     if stored[row["id"]] != row:
                         raise ValueError(f"检索 {row['id']} 已存在，请为新检索指定新 ID")
                     continue
-                path = work / "batches" / (day + "-searches.jsonl")
+                path = work / "batches" / (search_day + "-searches.jsonl")
                 path.parent.mkdir(exist_ok=True)
+                needs_break = path.is_file() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
                 with path.open("a", encoding="utf-8") as f:
+                    if needs_break:
+                        f.write("\n")
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 stored[row["id"]] = row
             gap_path = work / "gaps.jsonl"
             gaps = {r["id"]: r for r in read_lines(gap_path)}
             for row in patch.get("gaps", []):
-                day = date.fromisoformat(row["date"]).isoformat()
-                dates.append(day)
+                dates.append(day(row["date"]))
                 if row["id"] in gaps and gaps[row["id"]] != row:
                     raise ValueError(f"保留既有待补记录，以新 ID 登记后续跟进 {row['id']}")
                 gaps[row["id"]] = row
@@ -761,10 +879,13 @@ def prepare(root, data, vocab, patch, output):
                 "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in gaps.values()), encoding="utf-8"
             )
             period_path = work / "period.json"
-            period = json.loads(period_path.read_text(encoding="utf-8"))
+            period = read(period_path)
             period["last_search"] = max([period["last_search"], *dates])
             period_path.write_text(json.dumps(period, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            audit_searches(work)
+        audit_searches(work)
+        written, written_vocab = read_catalog(work)
+        if written != updated or written_vocab != vocab:
+            raise ValueError("导入后重新读取的记录与待写入内容不一致")
         for path, s in render(work, updated, vocab).items():
             (work / path).parent.mkdir(parents=True, exist_ok=True)
             (work / path).write_text(s, encoding="utf-8")
@@ -799,7 +920,7 @@ def main():
     data, vocab = read_catalog(root)
     ids = validate(data, vocab)
     if args.cmd == "prepare":
-        prepare(root, data, vocab, json.loads(args.patch.read_text(encoding="utf-8-sig")), args.output)
+        prepare(root, data, vocab, read(args.patch), args.output)
         return
     if args.cmd in ("build", "validate"):
         audit_searches(root)
@@ -813,15 +934,22 @@ def main():
                 raise ValueError(f"目录过期，请先 build 再 validate: {rel}")
         print(json.dumps({k: len(v) for k, v in data.items()}, ensure_ascii=False))
         return
-    if not args.question and not args.tag and not args.collection and args.year is None:
-        parser.error("请提供问题、标签或文献范围")
+    filters = [kind for kind, enabled in (
+        ("papers", args.collection or args.year is not None), ("results", args.origin), ("resources", args.access)
+    ) if enabled]
+    if not args.question and not args.tag and not filters:
+        parser.error("请提供问题、标签、来源、访问条件或文献范围")
+    if len(filters) > 1 or filters and args.type not in {"all", filters[0]}:
+        parser.error("年份与文献窗口限查论文，来源限查结果，访问条件限查资源")
+    if filters:
+        args.type = filters[0]
     result = query(data, vocab, ids, args.question, args.tag, args.type, args.near)
     if args.origin:
         result["matches"] = [m for m in result["matches"] if m["record"].get("origin") == args.origin]
     if args.access:
         result["matches"] = [m for m in result["matches"] if m["record"].get("access") == args.access]
     if args.collection or args.year is not None:
-        period = json.loads((root / "period.json").read_text(encoding="utf-8-sig"))
+        period = read(root / "period.json")
         result["matches"] = [
             m
             for m in result["matches"]
@@ -878,6 +1006,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, KeyError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, csv.Error) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)

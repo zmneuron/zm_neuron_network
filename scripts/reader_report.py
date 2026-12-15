@@ -21,20 +21,13 @@ import tempfile
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
-from delivery_response import _image_links
+from check_records import csv_number, fingerprint as file_hash, read as read_json, require
 
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
+_ERRORS = (OSError, ValueError, SyntaxError, TypeError, KeyError, AttributeError, IndexError, OverflowError, csv.Error)
 
 
 def digest(b):
     return hashlib.sha256(b).hexdigest()
-
-
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def path_at(root, ref):
@@ -45,18 +38,10 @@ def path_at(root, ref):
     return p
 
 
-def file_hash(file):
-    with file.open("rb") as stream:
-        h = hashlib.sha256()
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
 def table_rows(p):
     with p.open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.reader(stream))
-    require(len(rows) >= 2 and all(rows[0]) and len(rows[0]) == len(set(rows[0])) and
+        rows = list(csv.reader(stream, strict=True))
+    require(len(rows) >= 2 and rows[0] and all(k.strip() for k in rows[0]) and len(rows[0]) == len(set(rows[0])) and
             all(len(row) == len(rows[0]) for row in rows[1:]), f"Empty or malformed table: {p.name}")
     return rows
 
@@ -85,22 +70,40 @@ class ReaderHTML(HTMLParser):
         self.heading = []
         self.capture = ""
         self.elements = []
+        self.issues = []
+        self.rules = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        selectors = {"*", tag, "#" + (attrs.get("id") or ""), *("." + c for c in classes),
+                     *(tag + "." + c for c in classes)}
+        declarations = [code for selector, code in self.rules if selector in selectors]
+        declarations.append(attrs.get("style") or "")
         styles = {}
-        for declaration in (attrs.get("style") or "").lower().split(";"):
+        for declaration in ";".join(declarations).lower().split(";"):
             name, colon, val = declaration.partition(":")
             if colon:
                 styles[name.strip()] = val.partition("!")[0].strip()
         _, excluded, invisible = self.elements[-1] if self.elements else ("", False, False)
-        excluded = excluded or "hidden" in attrs or styles.get("display") == "none" or tag in {"script", "style", "template"}
+        def zero(value):
+            return re.fullmatch(r"[+-]?(?:0+(?:\.0*)?|\.0+)(?:%|px|pt|em|rem)?", (value or "").strip()) is not None
+
+        excluded = (excluded or "hidden" in attrs or styles.get("display") == "none"
+                    or styles.get("content-visibility") == "hidden" or zero(styles.get("opacity"))
+                    or tag in {"script", "style", "template", "noscript"})
+        if tag == "img" and any(zero(styles.get(key, attrs.get(key))) for key in ("width", "height")):
+            excluded = True
         if styles.get("visibility") in {"visible", "hidden", "collapse"}:
             invisible = styles["visibility"] != "visible"
         if tag not in self.VOID:
             self.elements.append((tag, excluded, invisible))
         if excluded or invisible:
             return
+        if tag == "base" and attrs.get("href"):
+            self.issues.append("Use local image paths relative to the report without a base href")
+        if tag in {"source", "img"} and attrs.get("srcset"):
+            self.issues.append("Use a single verified PNG source in the offline report instead of srcset")
         if tag == "img":
             self.images.append(attrs.get("src", ""))
         if tag in {"title", "h1"}:
@@ -126,13 +129,60 @@ class ReaderHTML(HTMLParser):
             self.texts.append("\n")
 
     def handle_data(self, text):
+        if self.elements and self.elements[-1][0] == "style":
+            # Simple local stylesheets used by static report templates. Layout,
+            # complex selectors and clipping still need inspection in a browser.
+            for selectors, code in re.findall(r"([^{}]+)\{([^{}]+)\}", re.sub(r"/\*.*?\*/", "", text, flags=re.S)):
+                self.rules.extend((key.strip(), code) for key in selectors.split(","))
+            return
         if self.elements and any(self.elements[-1][1:]):
             return
         if self.capture == "title":
             self.title.append(text)
+            return  # A browser-tab title cannot supply a result missing from the body.
         elif self.capture == "h1":
             self.heading.append(text)
         self.texts.append(text)
+
+
+_LINK = re.compile(r"""(?<!\\)(!?)\[((?:\\.|[^\]\\\n])*)\]\(\s*(?:<([^>\n]+)>|((?:[^\s()\\]|\\.|\([^()\s]*\))+))(?:\s+["'][^\n]*?["'])?\s*\)""")
+_INLINE_CODE = re.compile(r"(?<!\x60)(\x60+)(?!\x60)[\s\S]*?(?<!\x60)\1(?!\x60)")
+
+
+def _markdown_body(value):
+    """Keep displayable Markdown, including prose with inequalities and local paths."""
+    text = re.sub(r"<!--[\s\S]*?(?:-->|$)", "", value)
+    lines, fence = [], ""
+    for line in text.splitlines():
+        marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif not line.startswith(("    ", "\t")):
+            lines.append(line)
+    body = "\n".join(lines)
+    if re.search(r"</?[A-Za-z][\w-]*(?:\s[^<>]*|/?)>", body):
+        # Angle-delimited Markdown targets are paths, not HTML start tags.
+        body = re.sub(r"(\]\(\s*)<([^>\n]+)>", r"\1&lt;\2&gt;", body)
+        doc = ReaderHTML()
+        doc.feed(body)
+        doc.close()
+        body = "".join(doc.texts)
+    return body
+
+
+def _visible(value):
+    """Visible prose for claims. A link destination or image alternative is not body text."""
+    body = _markdown_body(value)
+    return _LINK.sub(lambda match: "" if match[1] else match[2], body)
+
+
+def _image_links(value):
+    """Only inline Markdown figures outside hidden text and literal code examples."""
+    body = _INLINE_CODE.sub("", _markdown_body(value))
+    return [(m[3] or m[4], m[2]) for m in _LINK.finditer(body) if m[1]]
 
 
 def png_pixels(data):
@@ -140,12 +190,17 @@ def png_pixels(data):
         from PIL import Image
     except ImportError as e:
         raise ValueError("Pillow is required to decode the delivered PNGs") from e
-    with Image.open(io.BytesIO(data)) as img:
-        require(img.format == "PNG", "Expected a PNG image")
-        img.verify()
-    with Image.open(io.BytesIO(data)) as img:
-        rgba = img.convert("RGBA")
-        return digest(str(rgba.size).encode() + rgba.tobytes())
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            require(img.format == "PNG", "Expected a PNG image")
+            img.verify()
+        with Image.open(io.BytesIO(data)) as img:
+            rgba = img.convert("RGBA")
+            pixels = rgba.tobytes()
+            require(any(pixels[3::4]), "Transparent PNG has no visible content")
+            return digest(str(rgba.size).encode() + pixels)
+    except Image.DecompressionBombError as exc:
+        raise ValueError("PNG exceeds the decoder's safe image size") from exc
 
 
 def image_pixels(root, report, src):
@@ -204,10 +259,11 @@ def numeric_labels(root, spec, md, html):
         require(len(rows) == 1, f"Expected exactly one source row: {where}")
         decimals = item["decimals"]
         require(type(decimals) is int and 0 <= decimals <= 15, "Invalid decimal precision")
-        value = float(rows[0][col])
+        value = csv_number(rows[0][col])
         require(math.isfinite(value), "Nonfinite reported number")
         formatted = f"{value:.{decimals}f}"
-        pattern = re.escape(item["label"]) + r"[ \t*|:=：＝]*" + re.escape(formatted) + r"(?!\d|[.,]\d)"
+        pattern = (re.escape(item["label"]) + r"[ \t*|:=：＝]*" + re.escape(formatted)
+                   + r"(?!\d|[.,]\d|[eE][+-]?\d|\s*[×x]\s*10(?:\^|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]))")
         for name, body in (("Markdown", md), ("HTML", html)):
             require(re.search(pattern, body), f"{name}: missing value {formatted} directly after {item['label']}")
 
@@ -218,21 +274,23 @@ def axis_coverage(root, fig):
         require(exported["figure_sha256"] == file_hash(path_at(root, fig["path"])), f"Stale axes for {fig['id']}")
         rows = as_dicts(path_at(root, axis["table"]))
         for dim in ("x", "y"):
-            lo, hi = sorted(map(float, exported[dim + "lim"]))
+            limits = exported[dim + "lim"]
+            require(isinstance(limits, list) and len(limits) == 2 and all(type(v) in (int, float) for v in limits),
+                    f"Invalid {dim} range for {fig['id']}")
+            lo, hi = sorted(limits)
             require(math.isfinite(lo) and math.isfinite(hi) and lo < hi, f"Invalid {dim} range for {fig['id']}")
-            outside = sum(not lo <= float(r[axis[dim]]) <= hi for r in rows)
+            outside = sum(not lo <= csv_number(r[axis[dim]]) <= hi for r in rows)
             require(outside == 0, f"{fig['id']}: {outside}/{len(rows)} candidates outside the displayed {dim} range")
 
 
 def reader_files(root, spec, issues):
     md_file, html_file = [path_at(root, spec[k]) for k in ("markdown", "html")]
     md = md_file.read_text(encoding="utf-8-sig")
-    # Ignore literal code and comments when matching version headings and reported numbers.
-    visible = re.sub(r"<!--.*?-->", "", md, flags=re.S)
-    visible = re.sub(r"(?ms)^ {0,3}(\x60{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$", "", visible)
+    visible = _visible(md)
     html = ReaderHTML()
     html.feed(html_file.read_text(encoding="utf-8-sig"))
     html.close()
+    issues.extend(html.issues)
     headings = re.findall(r"(?m)^#\s+(.+)$", visible)
     version = re.compile(r"(?<![a-zA-Z0-9_.])" + re.escape(spec["model_version"]) + r"(?![a-zA-Z0-9_.])")
     for name, title in (("Markdown", headings[0] if headings else ""), ("HTML", "".join(html.title))):
@@ -273,19 +331,31 @@ def spec_digest(spec):
     return digest(json.dumps(spec, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+def _read_receipt(path):
+    record = read_json(path)
+    require(isinstance(record, dict) and record.get("format") == 2
+            and isinstance(record.get("spec"), str) and re.fullmatch(r"[a-f0-9]{64}", record["spec"])
+            and isinstance(record.get("inputs"), dict) and isinstance(record.get("outputs"), dict)
+            and isinstance(record.get("command"), list) and record["command"]
+            and all(isinstance(arg, str) and arg for arg in record["command"])
+            and type(record.get("returncode")) is int and isinstance(record.get("reader_issues"), list)
+            and all(isinstance(issue, str) for issue in record["reader_issues"]),
+            "Invalid reader rebuild receipt")
+    return record
+
+
 def check(root, spec):
     root = Path(root).resolve()
     numeric, reader = [], []
     count = 0
-    errors = (OSError, ValueError, SyntaxError, TypeError, KeyError, AttributeError)
     try:
         refs = descriptor(root, spec)
         try:
             count = reader_files(root, spec, reader)
-        except errors as e:
+        except _ERRORS as e:
             reader.append(str(e))
-        rec = read_json(path_at(root, spec["receipt"]))
-        require(rec.get("format") == 2 and rec.get("spec") == spec_digest(spec), "Missing or stale clean rebuild record")
+        rec = _read_receipt(path_at(root, spec["receipt"]))
+        require(rec["spec"] == spec_digest(spec), "Missing or stale clean rebuild record")
         require(rec.get("inputs") == {v: file_hash(path_at(root, v)) for v in spec["inputs"]},
                 "Inputs differ from clean rebuild")
         if rec["returncode"] != 0:
@@ -295,11 +365,10 @@ def check(root, spec):
             try:
                 require(rec["outputs"].get(ref) == data_fingerprint(root, ref, spec["tables"]),
                         f"Delivered output differs from clean rebuild: {ref}")
-            except errors as e:
+            except _ERRORS as e:
                 (numeric if ref in spec["tables"] else reader).append(str(e))
-    except errors as e:
+    except _ERRORS as e:
         numeric.append(str(e))
-        reader.append(str(e))
     def result(items):
         return {"status": "failed" if items else "passed", "issues": items}
     return {**result(numeric + reader), "numeric_reproduction": result(numeric),
@@ -309,7 +378,17 @@ def check(root, spec):
 def rebuild(root, spec, command):
     root = Path(root).resolve()
     refs = descriptor(root, spec)
-    require(command and all(isinstance(x, str) and x for x in command), "Supply a trusted build command explicitly")
+    require(isinstance(command, (list, tuple)) and command and all(isinstance(x, str) and x for x in command),
+            "Supply a trusted build command explicitly")
+    receipt = path_at(root, spec["receipt"])
+    require(not (root / spec["receipt"]).is_symlink(), "The reader receipt cannot be a symbolic link")
+    previous = None
+    if receipt.exists():
+        try:
+            previous = file_hash(receipt)
+            _read_receipt(receipt)
+        except _ERRORS as exc:
+            raise ValueError("Existing file is not a reader rebuild receipt; choose another receipt path") from exc
     with tempfile.TemporaryDirectory(prefix="zm-reader-") as scratch:
         base = Path(scratch).resolve()
         inputs = {}
@@ -328,15 +407,20 @@ def rebuild(root, spec, command):
         reader_issues = []
         try:
             reader_files(base, spec, reader_issues)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError) as e:
+        except _ERRORS as e:
             reader_issues.append(str(e))
-    receipt = path_at(root, spec["receipt"])
     receipt.parent.mkdir(parents=True, exist_ok=True)
     record = dict(format=2, spec=spec_digest(spec), command=command, inputs=inputs,
                   returncode=done.returncode, outputs=outputs, reader_issues=reader_issues)
     with tempfile.NamedTemporaryFile(mode="w", dir=receipt.parent, suffix=".tmp", encoding="utf8", delete=False) as tmp:
         json.dump(record, tmp, ensure_ascii=False, indent=2)
-    os.replace(tmp.name, receipt)
+    try:
+        require(path_at(root, spec["receipt"]) == receipt and
+                (file_hash(receipt) if receipt.exists() else None) == previous,
+                "Reader receipt changed during the rebuild; original file preserved")
+        os.replace(tmp.name, receipt)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
     return check(root, spec)
 
 
@@ -347,15 +431,18 @@ def main(argv=None):
     parser.add_argument("--spec", required=True, help="Reader spec JSON or an analysis JSON with completion_review.reader_report")
     args, command = parser.parse_known_args(argv)
     root = args.project.resolve()
-    spec = read_json(path_at(root, args.spec))
-    if "completion_review" in spec:
-        spec = spec["completion_review"]["reader_report"]
-    if args.mode == "build":
-        require(command and command[0] == "--", "Pass the trusted command after --")
-        result = rebuild(root, spec, command[1:])
-    else:
-        require(not command, "Check does not run commands")
-        result = check(root, spec)
+    try:
+        spec = read_json(path_at(root, args.spec))
+        if "completion_review" in spec:
+            spec = spec["completion_review"]["reader_report"]
+        if args.mode == "build":
+            require(command and command[0] == "--", "Pass the trusted command after --")
+            result = rebuild(root, spec, command[1:])
+        else:
+            require(not command, "Check does not run commands")
+            result = check(root, spec)
+    except _ERRORS as e:
+        result = {"status": "failed", "issues": [str(e)]}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return int(result["status"] != "passed")
 

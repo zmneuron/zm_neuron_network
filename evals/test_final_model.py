@@ -142,7 +142,7 @@ class FinalModelTests(unittest.TestCase):
         return finish_run(self.root, ref, outputs)
 
     def prepare(self, *, repeat_config=None, repeat_code="model.py", repeat_rate=2, repeat_region="ring",
-                signal=(0, 2, 2, 2), disposition="accepted", captured=False):
+                signal=(0, 2, 2, 2), disposition="accepted", captured=False, raw_fit=None):
         if not captured:
             self.dump("docs/task_plan.json", self.plan)
             review_project.capture_review(self.root)
@@ -188,6 +188,8 @@ class FinalModelTests(unittest.TestCase):
                 from recovery_fraction import RECOVERY_FIELDS
                 source.update({k: rule[k] for k in RECOVERY_FIELDS})
             source["csv_ref"] = run_ref.replace("run.json", rule["file"])
+            if key == "fit" and raw_fit is not None:
+                source["raw_calculation"] = raw_fit
             value = (self.reported_value if "precision" in target else
                      review_project._csv_statistic(self.root, source, {self.root / source["csv_ref"]}))
             context = self.plan["requirements"][i]["acceptance"]["comparisons"][0]["context"]
@@ -278,12 +280,26 @@ class FinalModelTests(unittest.TestCase):
         self.prepare()
         self.continue_with_same_model(affected=["fit"], attribution=["observation"])
         self.assertIn("重新提取观测", str(self.check("incomplete")["pending"]))
-        self.attach_reanalysis()
+        self.attach_reanalysis(scale=1)
         self.check("passed")
         raw = self.completion["comparisons"][0]
         raw.update(measurements_ref="fit.json", score_ref="fit_score.json")
         self.checked["fit"].update(read(self.root / "fit_score.json"))
         self.assertIn("不是本次模拟或分析的输出", str(self.check("failed")["issues"]))
+
+    def test_same_round_analysis_cannot_rescale_a_direct_reading_into_its_target(self):
+        self.prepare(repeat_rate=4)
+        self.attach_reanalysis(scale=0.5)
+        self.assertEqual(self.checked["fit"]["rows"][0]["state"], "passed")
+        self.assertIn("与冻结模拟原始输出复算值不同", str(self.check("failed")["issues"]))
+
+    def test_target_mean_rejects_a_predeclared_median_of_the_same_rows(self):
+        rule = self.plan["requirements"][0]["acceptance"]["comparisons"][0]["selectors"]["fit"]
+        for operation in ("median", "sum", "count"):
+            with self.subTest(operation=operation), patch.dict(rule, operation=operation):
+                report = check_final_plan(self.root, self.plan)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn("目标统计量", str(report["issues"]))
 
     def test_reanalysis_with_wrong_parent_or_missing_original_raw_input(self):
         self.prepare()
@@ -1041,6 +1057,54 @@ class FinalModelTests(unittest.TestCase):
                                              path="data/test.csv"))
         self.assertEqual(self.check("failed")["empirical_evaluation"]["status"], "not_evaluated")
 
+    def _prepare_calibration_response(self, response, unit="mV"):
+        repeat = self.allen_step_comparison(tolerance=3, configure_only=True)
+        self.table("data/train.csv", ["sweep", "condition", "delta_mV"], [[23, "minus_90_pA", response]])
+        self.plan["review"]["datasets"][0]["fields"]["delta_mV"]["unit"] = unit
+        self.prepare(repeat_config=repeat)
+        self.register_step_outputs()
+
+    def test_an_empty_recorded_calibration_response_does_not_verify_fit(self):
+        self._prepare_calibration_response("")
+        evidence = self.check("incomplete")
+        self.assertIn("有限数值响应", str(evidence["pending"]))
+        row = dict(comparison_id="fit", target_id="fit", status="passed", value=-17.62)
+        empirical = dict(status="satisfied", all_measured=True, rows=[row])
+        axes = dict(calibration=dict(status="satisfied", comparison_ids=["fit"]),
+                    independent_evaluation=dict(status="not_evaluated"), scientific_answer={})
+        report = dict(axes=axes, checks=dict(final_evidence=evidence, empirical_calibration=empirical))
+        review_project._reconcile_measurements(self.plan, report)
+        self.assertEqual(axes["calibration"]["status"], "not_evaluated")
+        self.assertEqual(empirical["status"], "not_evaluated")
+        self.assertFalse(empirical["all_measured"])
+        self.assertEqual((row["status"], row["value"]), ("not_evaluated", -17.62))
+
+    def test_zero_fraction_compares_raw_column_units_and_dimensionless_results(self):
+        from final_model import _direct_reference, _comparable_response_unit
+        target = dict(statistic="zero_fraction", unit="1", criterion=dict(kind="interval", bounds=[.49, .51]))
+        selector = dict(operation="zero_fraction", column_unit="Hz")
+        self.assertTrue(_comparable_response_unit(target, "Hz", selector))
+        self.assertFalse(_comparable_response_unit(target, "pA", selector))
+        self.assertFalse(_comparable_response_unit(dict(target, unit="Hz"), "Hz", selector))
+        _direct_reference(target, [0, 0, 15, 18], ["a", "b", "c", "d"])
+
+    def test_calibration_interval_must_reflect_the_selected_experimental_reading(self):
+        self._prepare_calibration_response(-3)
+        self.assertIn("实测读数 -3 mV", str(self.check("incomplete")["pending"]))
+
+    def test_calibration_uses_the_actual_response_unit(self):
+        self._prepare_calibration_response(-17.62, "pA")
+        self.assertIn("校准实测响应与目标单位不同", str(self.check("failed")["issues"]))
+
+    def test_container_identity_and_observation_table_can_be_recorded_separately(self):
+        repeat = self.allen_step_comparison(tolerance=3, configure_only=True)
+        self.dump("data/acquisition.json", {"specimen": "test", "sweep": 22})
+        self.plan["review"]["datasets"][1].update(source_ref="data/acquisition.json",
+            observations_ref="data/test.csv", files=["data/test.csv"])
+        self.prepare(repeat_config=repeat)
+        self.register_step_outputs()
+        self.check("passed")
+
     def analyze_step_error(self, *, use_response, copy_response=False):
         simulated, observed = "results/base/late.csv", "data/test.csv"
         predicted = review_project._csv_statistic(self.root, {"csv_ref":simulated, "column":"delta_mV"}, None)
@@ -1265,12 +1329,16 @@ class FinalModelTests(unittest.TestCase):
 
     def test_exact_column_operation_conditions_and_nested_output_path(self):
         self.prepare()
-        for change, message in ((dict(column="signal"), "统计运算"), (dict(operation="median"), "统计运算"),
+        for change, message in ((dict(column="signal"), "统计运算"), (dict(operation="median"), "目标统计量"),
                                 (dict(where={"phase": "formal", "cell_id": "0"}), "事前 where"),
                                 (dict(where={}), "事前 where"), (dict(csv_ref="results/repeat/sub/raw.csv"), "文件路径")):
             with self.subTest(change=change):
-                self.rescore("fit", change)
-                self.assertIn(message, str(self.check("failed")["requirements"]["fit"]["issues"]))
+                if "operation" in change:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.rescore("fit", change)
+                else:
+                    self.rescore("fit", change)
+                    self.assertIn(message, str(self.check("failed")["requirements"]["fit"]["issues"]))
                 self.rescore("fit", dict(csv_ref="results/repeat/raw.csv", column="rate", operation="mean", where={"phase": "formal"}))
         self.analysis["datasets"][0]["fields"]["rate"]["unit"] = "mV"
         self.assertIn("单位与事前", str(self.check("failed")["issues"]))

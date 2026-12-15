@@ -2,12 +2,15 @@
 """Exercise upstream changes and failures using local responses, without network."""
 
 import copy
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_skill_sources.py"
@@ -107,6 +110,45 @@ class SourceChecks(unittest.TestCase):
                 self.assertEqual(report["version_check_status"], "incomplete")
                 self.assertEqual(report["sources"][0]["status"], "unverified")
                 self.assertEqual(report["semantic_review"]["status"], "required")
+
+    def test_offline_checks_local_bytes_without_a_request_or_a_claim_of_freshness(self):
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps(self.manifest), encoding="utf-8")
+        for changed in (False, True):
+            if changed:
+                (self.root / "skill.md").write_bytes(b"changed")
+            output = StringIO()
+            with patch.object(checker, "get_json", side_effect=AssertionError("unexpected request")), redirect_stdout(output):
+                code = checker.main(["--offline", "--manifest", str(manifest)])
+            self.assertEqual(code, 2)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["version_check_status"], "incomplete")
+            self.assertEqual(report["check_method"], "local_file_digests_only")
+            row = report["sources"][0]
+            self.assertEqual(row["status"], "not_queried_by_request")
+            self.assertIsNone(row["upstream_commit"])
+            self.assertEqual(row["local_integrity"]["status"], "failed" if changed else "verified")
+
+    def test_incomplete_metadata_cannot_confirm_changes_or_removals(self):
+        item = {"path": "skills/example/SKILL.md", "type": "blob", "sha": BLOB}
+        for branch, truncated, entries in (
+            ("", False, [item]), ("main", None, []), ("main", False, {}),
+            ("main", False, [dict(item, sha="invalid")]),
+            ("main", False, [item, dict(item, sha=HEAD)]),
+        ):
+            with self.subTest(branch=branch, truncated=truncated, entries=entries):
+                def invalid(path):
+                    return {"default_branch": branch, "sha": HEAD, "truncated": truncated, "tree": entries}
+                report = self.report(invalid)
+                self.assertEqual(report["version_check_status"], "incomplete")
+                self.assertEqual(report["sources"][0]["status"], "unverified")
+                self.assertEqual(report["sources"][0]["changed_files"], [])
+
+    def test_incomplete_local_adaptation_is_rejected_before_network(self):
+        self.source["adaptations"] = [{"sha256": "d" * 64}]
+        with self.assertRaises(ValueError):
+            self.report(self.fetch())
+        self.assertEqual(self.requests, [])
 
     def test_one_repository_failure_does_not_discard_other_results(self):
         other = copy.deepcopy(self.source)

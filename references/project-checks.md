@@ -6,6 +6,8 @@
 
 ## 在构建前登记本轮要求
 
+从委托确定任务范围后再填模板。模板空项只用于起草。`review.regulation.mode` 按[调控范围](regulation-design.md)填 `not_requested`、`scoped` 或 `implementation`。未委托调控时记录理由与原要求出处，不引入干预比较。`review.simulation_budget` 只登记真实的资源约束，调用次数用 `simulator calls`，累计计算。本轮未定上限可保留 `null`，不能据此声称资源用尽。
+
 将[任务模板](../assets/task_plan.json)填写为 `docs/task_plan.json`。它是对当前构建方法的结构化引用，不另写一份科学方案。先人工核对用户目标、主要输出及必需机制，再登记；工具不会从一段自然语言自动推导完整研究要求。
 
 | 字段 | 含义 |
@@ -38,11 +40,13 @@
 
 有已确定、可由标量表格复算的主读数时，在上述选模行的 `primary_readouts` 复用交付结论 ID，登记将来的取数表、列、条件和聚合算法。例如 `{"narrow_difference":{"csv_ref":"analysis/contrasts.csv","column":"mean_delta","where":{"metric":"slope_35_45","contrast":"fewer_minus_weaker"},"operation":"first"}}`。同一主张的区间端点可按各自列登记。支持 `first/mean/median/sum/zero_fraction`，条件按表中原文字填写。正式交付时结果段的 `question_groups[].claim_ids` 指向同一条可复算数值，程序核对出处并核对在报告和答复中的显示。新分析单列。轨迹、层级统计等使用原比较器，说明相应窗口与取数依据。旧工程保留原有登记，通过原判据与读数人工回查。
 
-在 `analysis.json` 的 `completion_review.delivery.figure_roles` 填入模型图 `model_figure` 及每个已登记部分各自独立的图号。完整调控研究含 `baseline, adverse, regulation` 三张结果图。模型图条目的 `model_overview` 用 `flow` 和 `modules` 列出图内实际标注，用 `contribution` 写图上具体创新或复现内容。每题沿用 `question_groups` 的结果图、数值和解释。结果图的 `design_ref` 可直接指向图件计划中的一条参考图阅读记录；同一节有多篇论文时用 `literature_figure` 指定 `paper, panel, comparison, reason`。同一运行且各条件共用一张表时，可用 `condition_measurements` 按条件引用既有 `comparison_id, measurement_id` 的数据行及列。图件实际显示为位图或轮廓文字时，在其 `visual_review` 中按导出文件记下 `file, sha256, labels, observation`，记录正常阅读尺寸下亲眼看到的中文标注与具体情况。每个结果图与每个主问题均须能回到已有运行和读数。[呈现与读图](literature-figures.md)
+在 `analysis.json` 的 `completion_review.delivery.figure_roles` 填入模型图 `model_figure` 及每个已登记部分各自独立的图号。完整调控研究分别为 `baseline, adverse, regulation` 指定对应结果图。模型示意图单列，完整研究另交付至少 6 幅各有科学信息的实算结果图，按[完整交付要求](result-delivery.md)核对。模型图条目的 `model_overview` 用 `flow` 和 `modules` 列出图内实际标注，用 `contribution` 写图上具体创新或复现内容。每题沿用 `question_groups` 的结果图、数值和解释。结果图的 `design_ref` 可直接指向图件计划中的一条参考图阅读记录；同一节有多篇论文时用 `literature_figure` 指定 `paper, panel, comparison, reason`。同一运行且各条件共用一张表时，可用 `condition_measurements` 按条件引用既有 `comparison_id, measurement_id` 的数据行及列。图件实际显示为位图或轮廓文字时，在其 `visual_review` 中按导出文件记下 `file, sha256, labels, observation`，记录正常阅读尺寸下亲眼看到的中文标注与具体情况。每个结果图与每个主问题均须能回到已有运行和读数。[呈现与读图](literature-figures.md)
 
 新模板的 `readout_registration: per_question` 要求每题落实取数方式。若主要比较使用完整轨迹、分布或其他无法用上述标量表达的读数，填 `non_scalar_readout`，用 `kind`（`trajectory/distribution/other`）、`description` 和 `method_ref` 引用已有的比较方法。设计冻结时一并保存。读数在每道题的回答或明确标明该题的小节中展示。报告与答复按完整数值、正负号及单位核对。条件的显示名可以翻译，作图使用的条件标识应能找到实际运行或该条件的取数行。
 
 两个机制直接比较时，可以从汇总表按列读出均值和区间，并把每项的 `raw_calculation` 指向原始逐单位表。例如 `{"csv_ref":"results/paired.csv","column":"rate","unit":"Hz","unit_id":"network","arm":"condition","left":"fewer","right":"weaker","where":{"window":"rest"},"operation":"paired_ci95_low"}`。同一表用 `paired_mean`、`paired_ci95_low`、`paired_ci95_high` 分别复核均值和双侧配对 t 区间端点。可用 `expected_ids` 登记预定编号。一个单位只报告差值。
+
+双侧 95% t 区间用同一组配对差值和自由度 `n−1` 计算。临界值由 `T²/(df+T²)` 服从的 Beta 分布反解，避免不同版本的逆 t 函数在末位产生不一致。历史结果若仅端点末位变化，先核对运行环境、纳入单位和配对差值，再由原始数据另存复算表。保留原表，不能改动原定容许范围或把不确定性当作数值舍入。
 
 ## 记录实际检查，不手工填写成功标签
 
@@ -86,7 +90,7 @@ python <skill_dir>/scripts/check_project.py --project <project> --phase implemen
 
 需要保存时加 `--output results/<run_id>/project_check.json`，只在已有目录中新建文件，不覆盖原记录。报告分开列出要素、参数/实例与输出检查，实测验证另行报告。计划阶段检查方法、要求和计划中的模块关系，不要求源码已存在；实施阶段读取实际记录、参数与输出。不因没有全文、原始数据或预算就将本轮必需要求改为可选。
 
-旧工程缺少新格式时从实际记录补充可恢复内容。无法恢复的运行或检查明确未完成，不能为通过新工具补写从未发生的检查。独立交付时复制实际使用的检查脚本及其导入依赖；联合检查需包含 `check_model.py`、`check_elements.py`、`check_outputs.py`、`check_records.py`、`review_project.py`、`check_reuse.py`、`check_regulation.py`、`show_progress.py` 和 `calibration.py`，清单检查还需同时保存原文副本与 `element-catalog.json`；以 `--checklist` 指向随工程保存的清单。采用网页导出时另保留 `build_viewer.py` 及对应的 `assets/progress_viewer.html`；自动打开还保留 `preview_viewer.py`。网页服务不作为科学检查通过的前置条件。
+旧工程缺少新格式时从实际记录补充可恢复内容。无法恢复的运行或检查明确未完成，不能为通过新工具补写从未发生的检查。独立交付时复制实际使用的检查脚本及其导入依赖；联合检查直接附上当时使用的 `scripts/` 目录及各项实际依赖，保留 `measurements.py` 与 `observation_sources.py` 等共用模块。清单检查还需同时保存原文副本与 `element-catalog.json`；以 `--checklist` 指向随工程保存的清单。采用网页导出时另保留 `build_viewer.py` 及对应的 `assets/progress_viewer.html`；自动打开还保留 `preview_viewer.py`。网页服务不作为科学检查通过的前置条件。
 
 ## 逐阶段回查与结束条件
 
@@ -130,6 +134,10 @@ python <skill_dir>/scripts/check_project.py --project <project> --phase implemen
 常规检查的 `checks.remaining_work` 列出已识别的待做动作和须判断的原句。原题的某项检验确需新增独立记录时，先核对已有来源。已核实资料受阻，可用该项的 `dataset_id` 对应原登记的缺失资料，保留这项等待及恢复条件。`continue_now=true` 表示本次调用还有应执行的动作，按 `next_action` 继续使用相应工具。可发送阶段报告时在当前会话通报，然后执行下一项工作。获准发送最终正文时核对 `ready_to_send_final_model`。程序能核对登记的动作、数值出处和一部分明确表述。最终仍要通读报告及答复，判断措辞不同的局限是否影响原结论。
 
 ## 在阶段转换恢复和交付前执行复核
+
+没有保存事前要求的草稿应先查看缺项，`--capture` 返回的 `acceptance_status` 和 `pending` 指明已有标准与未决内容。完成设计才能开始正式比较。新一轮调参沿用原要求，保留上一轮分析与相应文件。绑定过的原件丢失时找回原件。无计划的早期项目按[旧记录续接](versioning.md#缺少当前计划时怎样恢复)处理。
+
+即使没有交付资格，仍可核查阶段报告。`--stage-report-output` 生成的新稿必须与已复算内容相符。导出完整正文时，`--response-output` 先核对将实际写出的正文。输出须在工程内，使用尚不存在的路径，不能与计划、结论文件或其他输出重合。`--capture` 不与发送稿核对或报告导出混用。
 
 首次讨论先在原方案和进度记录中保存用户原话的出处、已确定的目标及待决定范围。逐批讨论时可随时查看设计完成度。科学问题、选模、对照和主读数已明确且达到 95% 后，在正式运行前用 [review_project.py](../scripts/review_project.py) 的 `--capture` 保存本轮原定设计。之后沿用 `docs/task_plan.json` 保存当前要求，`analysis.json` 保存完成判断，`docs/progress.md` 记录关键决定与下一动作。
 

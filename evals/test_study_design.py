@@ -165,6 +165,15 @@ class StudyDesignChecks(unittest.TestCase):
         unresolved["topic"] = "control"
         self.assertIn("关键决定", " ".join(self.check()["issues"]))
 
+    def test_a_placeholder_with_a_file_is_not_a_resolved_decision(self):
+        first = self.design["decisions"][0]
+        for answer in ("待定", "TBD", "待确认"):
+            with self.subTest(answer=answer):
+                first["answer"] = answer
+                result = self.check()
+                self.assertIn(first["id"], result["open_decisions"])
+                self.assertEqual(result["status"], "incomplete")
+
     def test_no_coverage_by_duplicating_prompts_or_using_absent_sources(self):
         first = self.design["decisions"][0]
         self.add_row()["prompt"] = first["prompt"]
@@ -191,12 +200,38 @@ class StudyDesignChecks(unittest.TestCase):
         self.choices[1]["alternative"] = "指定复现使用原表示，无法刻画输入的位置效应"
         self.assertEqual(self.check()["status"], "ready")
 
+    def test_duplicate_question_or_nonboolean_requirement_cannot_be_dropped(self):
+        for qid, required in (("Q", True), (" Q", False), ("Q2", "true"), ("Q2", 1)):
+            with self.subTest(question=qid, required=required):
+                self.review["questions"].append(dict(id=qid, required=required, text="另一个问题"))
+                self.assertEqual(self.check()["status"], "incomplete")
+                self.review["questions"].pop()
+
+    def test_one_claim_cannot_require_two_different_columns(self):
+        self.review["questions"].append(dict(id="Q2", required=True, text="持续放电由何维持？"))
+        second = copy.deepcopy(self.choices[0])
+        second["question_id"] = "Q2"
+        self.choices.append(second)
+        self.assertEqual(self.check()["status"], "ready")
+        second["primary_readouts"]["rate"]["column"] = "other_rate"
+        self.assertEqual(self.check()["status"], "incomplete")
+
+    def test_future_readout_location_must_be_internal_even_before_the_file_exists(self):
+        source = self.choices[0]["primary_readouts"]["rate"]
+        self.assertEqual(self.check()["status"], "ready")
+        for path in ("../other.csv", r"..\other.csv", "C:/external.csv", "/outside.csv", "method.md"):
+            with self.subTest(path=path):
+                source["csv_ref"] = path
+                self.assertEqual(self.check()["status"], "incomplete")
+
     def test_roles_are_distinct_and_limited_scope_has_a_recorded_source(self):
         self.design["conditions"]["regulation"] = self.design["conditions"]["adverse"]
         self.assertEqual(self.check()["status"], "incomplete")
         self.review.update(delivery_profile="scoped", delivery_scope_reason="用户只要求审查现有基线。",
                            delivery_scope_ref=self.source)
         self.assertEqual(self.check()["status"], "scoped")
+        self.review["final_model_requested"] = "true"
+        self.assertEqual(self.check()["status"], "incomplete")
         self.review["final_model_requested"] = True
         self.assertEqual(self.check()["status"], "incomplete")
 

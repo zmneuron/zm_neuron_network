@@ -120,6 +120,70 @@ class ModelChecks(unittest.TestCase):
         self.assertEqual(report["summary"]["populations"], {"E": 2, "I": 1})
         self.assertEqual(report["summary"]["contacts_by_projection"], {"E_I": 2, "I_E": 1})
 
+    def test_declared_network_counts_include_missing_projections_and_legitimate_zeros(self):
+        self.edges = self.edges[:2]
+        self.network["connections"]["projections"]["I_E"]["count_path"] = "/populations/I/n"
+        self.assert_issue(self.check(), "projection_counts")
+        self.network["connections"]["projections"]["I_E"].pop("count_path")
+        result = self.check()
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["summary"]["contacts_by_projection"]["I_E"], 0)
+        self.assertTrue(any(m.get("projection") == "I_E" for m in result["manual_review"]))
+        self.config["expected_contacts"] = 0
+        self.rows.append(dict(self.rows[0], parameter_id="contacts", config_path="/expected_contacts",
+                              source_value="0", model_value="0"))
+        self.network["connections"]["projections"]["I_E"]["count_path"] = "/expected_contacts"
+        self.assertEqual(self.check()["status"], "passed")
+
+    def test_nested_empty_and_conflicting_array_mappings_cannot_pass(self):
+        row = dict(self.rows[6], parameter_id="p00", config_path="/probability/0/0",
+                   source_value="0.2", model_value="0.2", model_unit="ms", source_unit="ms")
+        self.rows.append(row)
+        self.assert_issue(self.check(), "parameter")
+        self.rows.pop()
+        self.config["probability"][0] = []
+        self.rows[6].update(source_value="[[], [0.4, 0]]", model_value="[[], [0.4, 0]]")
+        self.assert_issue(self.check(), "parameter")
+
+    def test_unsupported_explicit_units_must_still_agree(self):
+        self.config["observed"] = {"value": 2, "unit": "spikes/trial"}
+        self.rows.append(dict(self.rows[0], parameter_id="trial_rate", config_path="/observed/value",
+                              model_unit="Hz", source_unit="Hz"))
+        self.assert_issue(self.check(False), "parameter")
+        self.rows[-1].update(model_unit="spikes/trial", source_unit="spikes/trial")
+        self.assertEqual(self.check(False)["status"], "passed")
+
+    def test_project_files_and_optional_report_cannot_escape(self):
+        self.save()
+        with tempfile.TemporaryDirectory() as other:
+            folder = Path(other)
+            code = folder / "second.py"
+            code.write_text("# unrelated", encoding="utf-8")
+            self.rows[0]["code_ref"] = str(code)
+            self.assert_issue(self.check(False), "parameter")
+            output = folder / "report.json"
+            result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPT), "--project", str(self.root),
+                                     "--config", "config.json", "--parameters", "parameters.csv", "--output", str(output)],
+                                    capture_output=True, text=True, encoding="utf-8")
+            self.assertFalse(output.exists())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("report_output", {i["check"] for i in json.loads(result.stdout)["issues"]})
+
+    def test_unrepresentable_conversions_are_not_zeros_or_infinities(self):
+        for value, source, target in ((1e308, "s", "ms"), (1e-320, "pA", "A")):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                checker.convert(value, source, target)
+        self.assertEqual(checker.convert(1e-320, "pA", "pA"), 1e-320)
+
+    def test_config_duplicate_keys_and_invalid_json_pointers_fail(self):
+        self.save()
+        path = self.root / "config.json"
+        path.write_text('{"tau_ms":0,' + path.read_text(encoding="utf-8")[1:], encoding="utf-8")
+        self.assert_issue(checker.check_project(self.root, "config.json", "parameters.csv"), "input")
+        with self.assertRaises(ValueError):
+            checker.pointer({"a~2b": 5}, "/a~2b")
+        self.assertEqual(checker.pointer({"a~2b": 5}, "/a~02b"), 5)
+
     def test_self_consistent_wrong_time_conversion_is_rejected(self):
         self.config["tau_ms"] = 0.020
         self.rows[2]["model_value"] = "0.020"

@@ -34,6 +34,14 @@ class CalibrationChecks(unittest.TestCase):
         frozen = freeze_candidate(report, self.config, evaluation_criteria_fingerprint=fingerprint(targets))
         return frozen, evaluation
 
+    def test_score_checks_statistic_even_when_only_the_value_matches(self):
+        self.targets[0]["statistic"] = "mean"
+        self.obs["rate"].update(statistic="mean", source=dict(operation="median"))
+        with self.assertRaisesRegex(ValueError, "目标统计量"):
+            self.score()
+        self.obs["rate"]["source"]["operation"] = "first"
+        self.assertEqual(self.score()["status"], "passed")
+
     def test_inside_interval_not_forced_to_centre(self):
         for value in (10, 11, 14):
             self.obs["rate"]["value"] = value
@@ -85,9 +93,42 @@ class CalibrationChecks(unittest.TestCase):
     def test_threshold_uncertainty_is_not_false_pass(self):
         self.targets[0]["uncertainty_rule"] = "contained_interval"
         self.obs["rate"].update(estimate_interval=[9, 13], interval_meaning="range over specified seeds")
-        self.assertEqual(self.score()["status"], "pending")
+        report = self.score()
+        self.assertEqual(report["status"], "pending")
+        self.assertEqual(report["rows"][0]["reason"], "interval_crosses_criterion")
+        for field in ("aggregate_score", "max_required_violation"):
+            self.assertIsNone(report[field])
         self.obs["rate"]["estimate_interval"] = [11, 13]
         self.assertEqual(self.score()["status"], "passed")
+
+    def test_unknown_bound_or_interval_meaning_needs_text(self):
+        for reason in ("   ", True):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                self.score(targets=[dict(self.targets[0], criterion=None, unavailable_reason=reason)])
+            with self.subTest(meaning=reason), self.assertRaises(ValueError):
+                self.score(targets=[dict(self.targets[0], uncertainty_rule="contained_interval")],
+                           obs={"rate": dict(self.obs["rate"], estimate_interval=[10, 14], interval_meaning=reason)})
+
+    def test_nonfinite_normalized_errors_are_not_serialized_or_ranked(self):
+        self.obs["rate"]["value"] = 1e200
+        report = self.score()
+        self.assertEqual(report["status"], "infeasible")
+        self.assertIsNone(report["aggregate_score"])
+        self.targets[0]["scale"] = 1e-200
+        report = self.score()
+        self.assertEqual(report["status"], "invalid_run")
+        self.assertIsNone(report["max_required_violation"])
+        self.assertIsNone(report["rows"][0]["violation"])
+        fingerprint(report)  # Serializes with allow_nan=False.
+
+    def test_positive_distance_must_not_underflow_to_a_zero_loss(self):
+        self.targets[0].update(scale=1, criterion=dict(kind="interval", bounds=[0, 0]))
+        self.obs["rate"]["value"] = 1e-200
+        report = self.score()
+        self.assertEqual(report["status"], "infeasible")
+        self.assertIsNone(report["aggregate_score"])
+        self.targets[0]["scale"] = 1e200
+        self.assertEqual(self.score()["status"], "invalid_run")
 
     def test_unit_interval_requires_identified_units_and_the_registered_run(self):
         rule = dict(file="units.csv", operation="mean", column="rate", column_unit="Hz", unit_id="animal_id",
@@ -147,6 +188,25 @@ class CalibrationChecks(unittest.TestCase):
         evaluation["status"] = "infeasible"
         self.assertFalse(assess_adoption(frozen, self.config, evaluation)["adoptable"])
         with self.assertRaises(ValueError): assess_adoption(frozen, self.config, self.score())
+
+    def test_absent_criteria_cannot_match_an_unregistered_evaluation(self):
+        _, evaluation = self.frozen_evaluation()
+        frozen = freeze_candidate(self.score(), self.config)
+        del evaluation["criteria_fingerprint"]
+        with self.assertRaisesRegex(ValueError, "criteria"):
+            assess_adoption(frozen, self.config, evaluation)
+        self.assertEqual(assess_adoption(frozen, self.config, require_evaluation=False)["status"],
+                         "calibrated_without_independent_evaluation")
+        with self.assertRaisesRegex(ValueError, "evaluation"):
+            assess_adoption(frozen, self.config, require_evaluation=None)
+
+    def test_pass_label_alone_cannot_override_required_rows(self):
+        frozen, evaluation = self.frozen_evaluation()
+        for rows in ([], [dict(evaluation["rows"][0], state="unmet")], [dict(evaluation["rows"][0], value=None)]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                freeze_candidate(dict(self.score(), rows=rows), self.config)
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                assess_adoption(frozen, self.config, dict(evaluation, rows=rows))
 
     def test_budget_persists_counts_failures_and_reserves_confirmation(self):
         budget = SimulationBudget(12)

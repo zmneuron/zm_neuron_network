@@ -7,13 +7,14 @@ review; callers should pass the review they have just computed for these inputs.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import sys
 from pathlib import Path
 
 import check_outputs
-from check_records import local, read, verify_run
+from check_records import fingerprint, local, read, same_structure, verify_run
+from current_project import resolve_current_plan
 
 
 COMPONENTS = {"baseline": "基础模型", "adverse": "负面影响模块", "regulation": "调控模块"}
@@ -61,45 +62,46 @@ def _checked_time(value):
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return value if parsed.tzinfo is not None else None
-    except ValueError:
+        return value if parsed.tzinfo is not None and parsed <= datetime.now(timezone.utc) else None
+    except (ValueError, OverflowError):
         return None
 
 
-def _axis_verified(root, name, value, review, plan, analysis):
-    """Use the just-computed review and verify actual referenced runs again."""
-    if not isinstance(review, dict) or review.get("consistent") is not True:
-        return False
-    if review.get("status") not in {"passed", "incomplete"}:
-        return False
-    if review.get("axes", {}).get(name) != value:
+def _axis_verified(name, value, review, plan, verified_run):
+    """Check the actual runs behind the reviewed axis before rendering it."""
+    if not review or not same_structure(review.get("axes", {}).get(name), value):
         return False
     try:
         checks = review.get("checks", {})
         if name == "execution":
             refs = value.get("run_refs", [])
-            return bool(refs) and all(verify_run(root, r, check_current_code=True)["model_version"] == plan.get("model_version") for r in refs)
+            return bool(refs) and all(verified_run(r) for r in refs)
         if name in {"calibration", "independent_evaluation"}:
             comparisons = checks.get("comparisons", {})
             ids = value.get("comparison_ids", [])
-            if not ids:
+            rows = [comparisons.get(i, {}) for i in ids]
+            if not rows or not all(row.get("axis") == name and not row.get("historical")
+                                   and verified_run(row["run_ref"]) for row in rows):
                 return False
-            for identity in ids:
-                row = comparisons.get(identity, {})
-                if row.get("status") != "passed" or row.get("axis") != name or row.get("historical"):
-                    return False
-                if verify_run(root, row["run_ref"], check_current_code=True)["model_version"] != plan.get("model_version"):
-                    return False
-            return True
+            statuses = {row.get("status") for row in rows}
+            if name == "independent_evaluation" and value.get("status") == "not_supported":
+                return (review.get("negative_test_completed") is True and "infeasible" in statuses
+                        and statuses <= {"passed", "infeasible"})
+            return statuses == {"passed"}
         if name == "scientific_answer":
             questions = {q["id"] for q in plan.get("review", {}).get("questions", []) if q.get("required")}
             answered = {q.get("id") for q in value.get("questions", [])
                         if q.get("state") == "answered" and q.get("comparison_complete") is True
                         and q.get("adequacy_reason")}
-            return bool(questions) and questions <= answered
+            unresolved = checks.get("scientific", {}).get("unresolved_question_ids", [])
+            return bool(questions) and questions <= answered and questions.isdisjoint(unresolved)
         if name == "delivery":
-            return isinstance(checks.get("delivery"), dict) and bool(checks["delivery"])
-    except (OSError, ValueError, TypeError, KeyError):
+            if "research_delivery" in plan.get("review", {}) and review.get("full_model_task"):
+                if checks.get("research_delivery", {}).get("status") != "passed":
+                    return False
+            return (review.get("ready_to_deliver") is True and
+                    checks.get("delivery", {}).get("ordered_response_verified") is True)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
     return False
 
@@ -121,7 +123,7 @@ def render_progress(root, plan, analysis, review=None):
     options = plan.get("review", {})
     options = options if isinstance(options, dict) else {}
     components = options.get("model_components", ["baseline"])
-    if (not isinstance(components, list) or not all(isinstance(x, str) for x in components)
+    if (not isinstance(components, list) or not components or not all(isinstance(x, str) for x in components)
             or len(set(components)) != len(components) or not set(components) <= set(COMPONENTS)):
         gaps.append("模型部分适用性记录无效，不能推断三部分均已完成。")
         components = []
@@ -133,18 +135,61 @@ def render_progress(root, plan, analysis, review=None):
 
     output_check = {"status": "not_reviewed", "step_statuses": {}, "issues": []}
     current = False
+    inputs = {}
     try:
         reference = plan.get("files", {}).get("analysis")
-        current = bool(reference) and read(local(root, reference)) == analysis
-        current = current and all(analysis.get(key) == plan.get(key) for key in ("plan_id", "model_version"))
+        current = bool(reference) and all(isinstance(plan.get(k), str) and plan[k].strip()
+                                          and analysis.get(k) == plan[k] for k in ("plan_id", "model_version"))
+        if current:
+            saved = resolve_current_plan(root)
+            manifest = local(root, reference)
+            current = same_structure(read(saved), plan) and same_structure(read(manifest), analysis)
+            if current:
+                inputs = {"plan": fingerprint(saved), "analysis": fingerprint(manifest)}
         if current and analysis.get("construction_steps"):
             output_check = check_outputs.check_project(root, Path(reference))
         elif not current:
             gaps.append("展示对象尚未保存、已改变或不属于当前模型版本，构建步骤不能标为已完成并检查。")
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        current = False
         gaps.append("无法读取当前构建记录：" + str(error))
 
-    figures = {x.get("id"): x for x in analysis.get("figures", []) if isinstance(x, dict)}
+    if not current:
+        analysis, completion = {}, {}
+    listed = analysis.get("figures", [])
+    figures = {x["id"]: x for x in (listed if isinstance(listed, list) else [])
+               if isinstance(x, dict) and isinstance(x.get("id"), str)}
+    review = review if isinstance(review, dict) else {}
+    if not (current and review.get("consistent") is True and review.get("status") in {"passed", "incomplete"}
+            and not review.get("historical")):
+        review = {}
+    if review:
+        try:
+            if analysis.get("report"):
+                inputs["report"] = fingerprint(local(root, analysis["report"]))
+            previous = review.get("progress", {}).get("checks", {}).get("inputs")
+            if previous is not None and previous != inputs:
+                gaps.append("计划、分析记录或报告在上次检查后已改变，须重新核对。")
+                review = {}
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            gaps.append("无法核对当前报告：" + str(error))
+            review = {}
+    verified = {}
+
+    def verified_run(ref):
+        if ref not in verified:
+            try:
+                run = verify_run(root, ref, check_current_code=True)
+                verified[ref] = run["model_version"] == plan["model_version"]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                verified[ref] = False
+        return verified[ref]
+
+    if review:
+        refs = review.get("axes", {}).get("execution", {}).get("run_refs", [])
+        if not isinstance(refs, list) or not all(isinstance(ref, str) and verified_run(ref) for ref in refs):
+            review = {}
+            gaps.append("本次运行的数据、代码或版本已无法核实，科学结论和交付状态须重新检查。")
     steps = analysis.get("construction_steps", [])
     if not isinstance(steps, list):
         gaps.append("构建步骤记录不可读。")
@@ -179,7 +224,7 @@ def render_progress(root, plan, analysis, review=None):
         checked_at = _checked_time(step.get("last_checked_at"))
         if state == "running" and checked_at is None:
             state = "unverified"
-            gaps.append(f"步骤 {identity} 的运行记录没有带时区的最近核实时间；需重新查看任务。")
+            gaps.append(f"步骤 {identity} 的最近核实时间缺失、未标时区或晚于当前时间，需重新查看任务。")
         method = step.get("method_summary")
         method_link = _link(root, step.get("method_ref"), "方法文档")
         if not isinstance(method, str) or not method.strip():
@@ -187,20 +232,21 @@ def render_progress(root, plan, analysis, review=None):
             if checked:
                 gaps.append(f"步骤 {identity} 已通过产物检查，但还需向用户说明实际怎样构建。")
         if method_link:
-            method += "；" + method_link
+            method = method.rstrip("。 ") + "。" + method_link
         result = step.get("observation") if checked else step.get("reason") or step.get("observation")
         if not isinstance(result, str) or not result.strip():
             result = "尚无可报告结果"
         if checked_at:
-            result += "；最近核实：" + checked_at
+            result = result.rstrip("。 ") + "。最近核实于 " + checked_at
         linked, available_ids = [], []
         ids = step.get("figure_ids", [])
         for fid in ids if isinstance(ids, list) else []:
-            figure = figures.get(fid)
+            figure = figures.get(fid) if isinstance(fid, str) else None
             if not figure:
                 gaps.append(f"步骤 {identity} 引用的图 {fid} 不在当前结果清单。")
                 continue
-            for reference in figure.get("files", []):
+            files = figure.get("files")
+            for reference in files if isinstance(files, list) else []:
                 link = _link(root, reference, f"图 {fid}")
                 if not link:
                     gaps.append(f"图 {fid} 的文件缺失。")
@@ -212,7 +258,7 @@ def render_progress(root, plan, analysis, review=None):
                     image = f"![{step.get('title', identity)}：{fid}](<{image_path}>)"
                     if image not in images:
                         images.append(image)
-        result += "；" + ("、".join(linked) if linked else "本步骤未产生结果图；不以示意图补造结果")
+        result = result.rstrip("。 ") + "。" + ("、".join(linked) if linked else "此步无单独图件。")
         rows.append(dict(id=identity, kind="step", title=step.get("title") or identity,
                          component=component, state=state, checked=checked, method=method,
                          result=result, figure_ids=sorted(set(available_ids)), required=step.get("required") is True))
@@ -223,7 +269,7 @@ def render_progress(root, plan, analysis, review=None):
     component_rows = []
     for identity, title in COMPONENTS.items():
         members = [r for r in step_rows if r["component"] == identity]
-        applicable = [r for r in members if r["state"] != "not_applicable"]
+        applicable = [r for r in members if r["required"] or r["state"] != "not_applicable"]
         if identity not in components:
             state, detail = "not_applicable", "按本轮已登记范围不开展，不能当作通过。"
         elif applicable and all(r["checked"] for r in applicable):
@@ -248,7 +294,7 @@ def render_progress(root, plan, analysis, review=None):
         value = value if isinstance(value, dict) else {}
         declared = value.get("status")
         valid_state = isinstance(declared, str) and declared in AXIS_STATES[identity]
-        checked = declared == success and current and _axis_verified(root, identity, value, review, plan, analysis)
+        checked = declared == success and current and _axis_verified(identity, value, review, plan, verified_run)
         state = "verified" if checked else "unverified" if not valid_state or declared == success else declared
         if state == "incomplete":
             state = "pending"
@@ -258,8 +304,7 @@ def render_progress(root, plan, analysis, review=None):
         if identity == "independent_evaluation":
             kind = options.get("independent_evidence", "biological")
             title += "（合成软件参考）" if kind == "synthetic" else "（真实生物数据）" if kind == "biological" else "（按声明来源）"
-            if (state == "not_supported" and current and isinstance(review, dict)
-                    and review.get("consistent") and review.get("negative_test_completed")):
+            if state == "not_supported" and _axis_verified(identity, value, review, plan, verified_run):
                 state = "tested_negative"
         axis_rows.append(dict(id=identity, kind="axis", title=title, state=state, checked=checked,
                               method="读取本轮独立判断及对应运行/比较", result=reason, figure_ids=[]))
@@ -299,7 +344,7 @@ def render_progress(root, plan, analysis, review=None):
     if images:
         details.append("已检查步骤的相关图：\n\n" + "\n\n".join(images))
     return dict(table_markdown=table, markdown=table + ("\n\n" + "\n\n".join(details) if details else ""),
-                rows=all_rows, gaps=gaps, checks=dict(outputs=output_check, current_inputs=current),
+                rows=all_rows, gaps=gaps, checks=dict(outputs=output_check, current_inputs=current, inputs=inputs),
                 scope="当前记录的展示；不是后台监控、生物学判定或科研全文审阅。")
 
 
@@ -314,7 +359,7 @@ def main(argv=None):
     root = args.project.resolve()
     try:
         import review_project  # CLI only; render_progress never imports/calls it.
-        plan = read(local(root, args.plan))
+        plan = read(resolve_current_plan(root, args.plan))
         reference = plan.get("files", {}).get("analysis")
         analysis = read(local(root, reference)) if reference and (root / reference).is_file() else {}
         review = review_project.check_review(root, args.plan, checkpoint="resume")
