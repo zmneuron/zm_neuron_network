@@ -131,16 +131,18 @@ def _registered_origin(root, data):
 
 
 def _recorded_simulation(root, path):
+    from check_records import local, read
     relative = path.relative_to(root).as_posix()
     for folder in path.parents:
         if folder == root:
             break
         record = folder / "run.json"
         if record.is_file():
-            with record.open(encoding="utf-8-sig") as stream:
-                run = json.load(stream)
+            location = record.relative_to(root).as_posix()
+            run = read(local(root, location))
             if run.get("stage") == "simulation":
-                if relative in run.get("output_sha256", {}) or relative in {run.get("config_ref"), record.relative_to(root).as_posix()}:
+                require(isinstance(run.get("output_sha256", {}), dict), "Malformed simulation outputs")
+                if relative in run.get("output_sha256", {}) or relative in (run.get("config_ref"), location):
                     return True
     return False
 

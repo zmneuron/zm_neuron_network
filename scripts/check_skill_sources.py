@@ -13,6 +13,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from check_records import parse_json, read
+
 SKILL = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = SKILL / "references/external-skills/sources.json"
 
@@ -94,7 +99,7 @@ def get_json(endpoint, timeout=8):
         "X-GitHub-Api-Version": "2022-11-28",
     })
     with urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+        return parse_json(response.read())
 
 
 def upstream_blobs(tree):
@@ -205,7 +210,7 @@ def main(argv=None):
     if not 1 <= args.timeout <= 30:
         parser.error("--timeout must be between 1 and 30 seconds")
     try:
-        manifest = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
+        manifest = read(args.manifest)
         report = make_report(manifest, args.manifest.resolve().parent,
                              args.active or ["zm_neuron_network"],
                              None if args.offline else lambda endpoint: get_json(endpoint, args.timeout))

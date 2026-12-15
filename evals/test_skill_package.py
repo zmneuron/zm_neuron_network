@@ -12,6 +12,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "evals"))
+import check_cases
 import check_elements
 import check_model
 import check_records
@@ -57,15 +59,41 @@ class PackageChecks(unittest.TestCase):
         self.assertEqual(re.findall(r"\$([a-z0-9_-]+)", prompt), [name])
         scenarios = check_records.read(ROOT / "evals/evals.json")
         self.assertEqual(scenarios["skill_name"], name)
-        cases = scenarios["evals"]
-        self.assertGreater(len(cases), 0)
-        self.assertEqual(len({c["id"] for c in cases}), len(cases))
-        for case in cases:
-            with self.subTest(case=case["id"]):
-                self.assertTrue(case["prompt"].strip() and case["expected_output"].strip() and case["expectations"])
-                for ref in case.get("files", []):
-                    if ".." not in Path(ref).parts:  # Local study cases are omitted from the public export.
-                        check_records.local(ROOT, ref)
+        pending = check_cases.inventory(ROOT)
+        self.assertEqual(pending["cases_run"], 0)
+        self.assertEqual(pending["cases_checked"], len(scenarios["evals"]))
+        self.assertGreater(pending["ready_count"], 0)
+        for row in pending["unavailable"]:
+            for entry in row["inputs"]:
+                self.assertEqual(entry["reason"], "project_required")
+
+    def test_isolated_entry_points_load_local_dependencies_from_outside_the_skill(self):
+        programs = []
+        for path in sorted((ROOT/"scripts").glob("*.py")):
+            code = path.read_text(encoding="utf8")
+            if 'if __name__ == "__main__"' in code and "import argparse" in code:
+                programs.append(path)
+        programs.extend(ROOT/"evals"/p for p in ("calibration_case.py", "fit_allen_voltage.py", "fit_allen_joint_grid.py", "check_cases.py"))
+        self.assertIn(ROOT/"scripts/evidence_index.py", programs)
+        with tempfile.TemporaryDirectory() as folder:
+            for path in programs:
+                with self.subTest(entry=path.name):
+                    run = subprocess.run([sys.executable,"-B","-I","-S","-X","utf8",str(path),"--help"],
+                                         capture_output=True, text=True, encoding="utf8", cwd=folder, timeout=45)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("--help", run.stdout)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_isolated_search_runs_with_standard_library_and_ignores_working_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder)/"check_records.py").write_text('raise AssertionError("wrong module")', encoding="utf8")
+            for mode in ("-I", "-P"):
+                command = [sys.executable, "-B", mode, "-S", "-X", "utf8", str(ROOT/"scripts/evidence_index.py"),
+                           "search", "单细胞放电适应", "--type", "results", "--json"]
+                result = subprocess.run(command, capture_output=True, text=True, encoding="utf8", cwd=folder, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                matches = json.loads(result.stdout)["matches"]
+                self.assertIn("o_cell_gouwens_mouse_index", [item["record"]["id"] for item in matches])
 
     def test_entry_routes_and_saved_guide_list_resolve_inside_the_skill(self):
         entry = (ROOT / "SKILL.md").read_text(encoding="utf-8-sig")

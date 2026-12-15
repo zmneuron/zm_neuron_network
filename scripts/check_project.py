@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import csv
 import json
 from pathlib import Path
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_elements
 import check_model

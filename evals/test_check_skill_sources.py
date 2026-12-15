@@ -8,12 +8,14 @@ import importlib.util
 from io import StringIO
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_skill_sources.py"
+sys.path.insert(0, str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location("skill_source_checker", SCRIPT)
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
@@ -53,6 +55,15 @@ class SourceChecks(unittest.TestCase):
 
     def report(self, fetch):
         return checker.make_report(self.manifest, self.root, ["zm_neuron_network", "example"], fetch)
+
+    def test_duplicate_manifest_fields_are_rejected_before_lookup(self):
+        manifest = self.root/"manifest.json"
+        manifest.write_text('{"sources": [],' + json.dumps(self.manifest)[1:], encoding="utf8")
+        from contextlib import redirect_stderr
+        with patch.object(checker, "get_json") as fetch, redirect_stderr(StringIO()) as diagnostic:
+            self.assertEqual(checker.main(["--manifest", str(manifest)]), 1)
+        self.assertIn("Duplicate JSON key", diagnostic.getvalue())
+        fetch.assert_not_called()
 
     def test_equal_head_needs_no_tree_and_never_clears_semantic_review(self):
         report = self.report(self.fetch(head=PIN))

@@ -7,7 +7,17 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
+# Command help is available without numerical packages.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("nwb", type=Path, help="Local path to the original Allen NWB file 491200821")
+    parser.add_argument("--figure", type=Path, help="Save a new held-out voltage comparison, without overwriting an existing file (requires matplotlib)")
+    args = parser.parse_args()
+
+try:
+    import numpy as np
+except ModuleNotFoundError as error:
+    raise ModuleNotFoundError("Install NumPy in the active Python environment before fitting voltage data") from error
 
 
 SPECIMEN = 313861794
@@ -201,8 +211,4 @@ def run(path, figure=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("nwb", type=Path, help="Local path to the original Allen NWB file 491200821")
-    parser.add_argument("--figure", type=Path, help="Save a new held-out voltage comparison, without overwriting an existing file (requires matplotlib)")
-    args = parser.parse_args()
     print(json.dumps(run(args.nwb, args.figure), indent=2, allow_nan=False))

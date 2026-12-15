@@ -18,18 +18,20 @@ import time
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL / "scripts"))
+sys.path.insert(0, str(SKILL / "evals"))
 from calibration import SimulationBudget, assess_adoption, fingerprint, freeze_candidate, score_targets
 from workflow_case import MODEL_FILES
+from check_records import read
 
 RUNNER = '''import csv, json, math, platform, sys
 from pathlib import Path
 from cells.dynamics import Cell
 from network.build import build
 from simulation.engine import simulate
-from run_records import begin_run, finish_run, exact_steps, verify_run
+from run_records import begin_run, finish_run, exact_steps, read, verify_run
 
 def run(root, config_ref, name, candidate):
-    config = json.loads((root/config_ref).read_text(encoding="utf-8"))
+    config = read(root/config_ref)
     exact_steps(config["duration_ms"], config["dt_ms"])
     output = "results/runs/" + name
     sources = [p.relative_to(root).as_posix() for p in sorted((root/"model").rglob("*.py"))]
@@ -37,7 +39,7 @@ def run(root, config_ref, name, candidate):
                        code_refs=sources, command=sys.orig_argv,
                        environment={"python": platform.python_version(), "solver": "explicit Euler"}, input_refs=[config_ref])
     # Construct exclusively from the configuration saved before execution.
-    saved = json.loads((root/output/"resolved_config.json").read_text(encoding="utf-8"))
+    saved = read(root/output/"resolved_config.json")
     cells, positions, edges = build(saved)
     assert len(cells) == saved["n_E"] + saved["n_I"] == saved["n"]
     assert all(a != b and d == saved["dt_ms"] and ((w > 0) == (int(a) < saved["n_E"])) for a,b,_,w,d in edges)
@@ -239,7 +241,7 @@ def experiment(root, prior_calls=0):
     dump(root,"model/adopted.json",dict(model=representative["id"] if decision["adoptable"] else "B0",decision=decision,
                                         config=representative["config"] if decision["adoptable"] else base,
                                         reason="No selection using held-out scores; never replace failed representative with held-out winner"))
-    assert fingerprint(json.loads((root/"model/config/B0.json").read_text())) == original
+    assert fingerprint(read(root/"model/config/B0.json")) == original
     summary = dict(status="completed",reference_type="synthetic",candidate_count=len(candidates),accepted_count=len(accepted),
                    confirmed_count=len(eligible),evaluated_count=len(evaluations),evaluation_passed=sum(c["report"]["status"]=="passed" for c in evaluations),
                    representative=representative["id"],adoption=decision, B0_status=b0["report"]["status"],

@@ -16,6 +16,9 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from current_project import resolve_current_plan
 from check_records import parse_json
 from reader_report import _visible

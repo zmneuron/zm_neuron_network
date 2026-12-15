@@ -11,8 +11,27 @@ import csv
 import hashlib
 import io
 import json
+from decimal import Decimal
+import math
 from pathlib import Path
 import warnings
+
+
+# This file is copied to analysis/plot.py and must also work outside the skill.
+def numeric(token):
+    result = float(token)
+    if not math.isfinite(result) or result == 0 and Decimal(token) != 0:
+        raise ValueError("图件来源的数值非有限或过小")
+    return result
+
+
+def decode(raw):
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("图件来源存在重复字段")
+        return data
+    return json.loads(raw, object_pairs_hook=unique, parse_float=numeric, parse_constant=numeric)
 
 
 def checked_bytes(root, ref, expected=None):
@@ -28,14 +47,14 @@ def checked_bytes(root, ref, expected=None):
 class Inputs:
     def __init__(self, root):
         self.root = root.resolve()
-        self.summary = json.loads(checked_bytes(self.root, "results/summary.json"))
+        self.summary = decode(checked_bytes(self.root, "results/summary.json"))
         if self.summary["status"] != "completed" or self.summary["reference_type"] != "synthetic":
             raise ValueError("只接受已完成的合成校准算例")
         self.index = None
         if "figure_inputs" in self.summary or "figure_inputs_sha256" in self.summary:
             if self.summary.get("figure_inputs") != "results/figure_inputs.json" or not self.summary.get("figure_inputs_sha256"):
                 raise ValueError("图件来源登记不完整")
-            self.index = json.loads(checked_bytes(self.root, self.summary["figure_inputs"],
+            self.index = decode(checked_bytes(self.root, self.summary["figure_inputs"],
                                                   self.summary["figure_inputs_sha256"]))
             if not isinstance(self.index, dict) or not self.index:
                 raise ValueError("图件来源登记为空")
@@ -50,16 +69,26 @@ class Inputs:
         return checked_bytes(self.root, ref, self.index[ref] if self.index is not None else None)
 
     def read(self, ref):
-        return json.loads(self.raw(ref))
+        return decode(self.raw(ref))
 
     def table(self, ref):
-        return list(csv.DictReader(io.StringIO(self.raw(ref).decode("utf-8-sig")), strict=True))
+        reader = csv.DictReader(io.StringIO(self.raw(ref).decode("utf-8-sig")), strict=True)
+        names = reader.fieldnames or []
+        if not names or len(names) != len(set(names)) or not all(k.strip() for k in names):
+            raise ValueError(f"图件来源列名重复或为空 {ref}")
+        rows = list(reader)
+        if any(None in row or None in row.values() for row in rows):
+            raise ValueError(f"图件来源列数不一致 {ref}")
+        return rows
 
 
 def load_inputs(root):
     src = Inputs(root)
     summary = src.summary
     freeze = src.read("results/selection_frozen.json")
+    for field in ("candidate_count", "accepted_count", "evaluated_count", "evaluation_passed"):
+        if type(summary.get(field)) is not int or summary[field] < 0:
+            raise ValueError(f"图件汇总计数无效 {field}")
     selected = freeze["representative"]
     ids = [r["candidate_id"] for r in freeze["members"]]
     if (selected != summary["representative"] or selected not in ids or len(ids) != len(set(ids))
@@ -190,7 +219,7 @@ def draw(plt, save, chinese, *, summary, candidates, ids, targets, plan, before,
     fig = plt.figure(figsize=(14, 4.9))
     grid = fig.add_gridspec(1, 3, width_ratios=[1, .92, 1.27], wspace=.36, top=.8, bottom=.2, left=.045, right=.99)
     header(fig, tr("合成网络的结构与校准方案", "Synthetic network and calibration design"))
-    xyz = np.array([[float(c[k]) for k in ("x", "y", "z")] for c in cells])
+    xyz = np.array([[numeric(c[k]) for k in ("x", "y", "z")] for c in cells])
     ax = fig.add_subplot(grid[0], projection="3d")
     title(ax, tr(f"A   复核网络 · 种子 {seed}", f"A   Confirmation network · seed {seed}"))
     for edge in edges:
@@ -254,7 +283,7 @@ def draw(plt, save, chinese, *, summary, candidates, ids, targets, plan, before,
     legend(ax, y=-.27)
     ax = axes[1]
     title(ax, tr("B   各候选与容许区间的距离", "B   Maximum excess over limits"))
-    vals = np.array([float(c["max_violation"]) for c in candidates])
+    vals = np.array([numeric(c["max_violation"]) for c in candidates])
     feasible = np.array([c["status"] == "passed" for c in candidates])
     n_first = sum(c["phase"] == "round1" for c in candidates)
     indexes = np.arange(1, len(vals)+1)
@@ -271,7 +300,7 @@ def draw(plt, save, chinese, *, summary, candidates, ids, targets, plan, before,
     title(ax, tr("C   相同连接下的脉冲序列", "C   Spikes with matched connectivity"))
     gap = len(cells)+2
     for i, rows in enumerate(spikes):
-        ax.scatter([float(row["time_ms"]) for row in rows], [int(row["cell_id"])+i*gap for row in rows],
+        ax.scatter([numeric(row["time_ms"]) for row in rows], [int(row["cell_id"])+i*gap for row in rows],
                    s=4, color=[red,teal][i], linewidths=0)
     ax.axvspan(0, cfg["burn_in_ms"], color="#E9EFF4", zorder=0)
     ax.set(xlabel=tr("时间 (ms)", "Time (ms)"), ylabel=tr("各网络内的细胞编号", "Cell ID within each network"),
@@ -288,7 +317,7 @@ def draw(plt, save, chinese, *, summary, candidates, ids, targets, plan, before,
     title(ax, tr("A   逐组复核参数组合", "A   Parameter combinations"))
     # Keep every caption outside the data rectangle, even for nearby points.
     inactive = [c for c in candidates if c["status"] != "passed"]
-    ax.scatter([float(c["drive_mV"]) for c in inactive], [float(c["tau_ms"]) for c in inactive],
+    ax.scatter([numeric(c["drive_mV"]) for c in inactive], [numeric(c["tau_ms"]) for c in inactive],
                color=grey, s=24, label=tr("校准未达标", "Outside limits"))
     for c in candidates:
         if c["status"] != "passed":
@@ -296,7 +325,7 @@ def draw(plt, save, chinese, *, summary, candidates, ids, targets, plan, before,
         name = c["id"]
         confirmed = name in ids
         label = name + (tr(" 进入评价"," tested") if confirmed else tr(" 复核未通过"," unconfirmed"))
-        ax.scatter(float(c["drive_mV"]), float(c["tau_ms"]), s=80, marker="o" if confirmed else "x",
+        ax.scatter(numeric(c["drive_mV"]), numeric(c["tau_ms"]), s=80, marker="o" if confirmed else "x",
                    color=teal if name == selected else purple, label=label)
     ax.set(xlabel=tr("背景驱动 D (mV)", "Background drive D (mV)"),
            ylabel=tr("膜时间常数 (ms)", "Membrane time constant (ms)"))

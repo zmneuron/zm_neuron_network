@@ -1,5 +1,5 @@
 {
-  "executed_utc": "2026-12-15T08:32:18.969564+00:00",
+  "executed_utc": "2026-12-15T09:07:28.259823+00:00",
   "command": [
     "python",
     "-B",
@@ -7,11 +7,11 @@
     "utf8",
     "evals/test_check_model.py",
     "--report",
-    "../../results/verified-check.json"
+    "../../results/corrected-check.json"
   ],
   "working_directory": "<skill_dir>",
   "python": "3.13.5",
-  "checker_sha256": "61accbb29c140f288fedecdf46afd16a31b576506a4d9aa43dac3efdf169a7d6",
+  "checker_sha256": "5a71ba9fc4b5c5b0209ad3cc7b73adaea95608cddd262c562e5c25c33de71ec0",
   "test_runner_sha256": "8dc41dd19efceeb0417d098bc457d03a829e487dc9f2bff5cdf5547cea6c9bc0",
   "parameter_template_sha256": "2f8ea8165cc8bde0c1e82d789c38c129c773463e320b290a8c63ee136602076d",
   "dependencies_sha256": {

@@ -17,6 +17,9 @@ import shutil
 import subprocess
 import sys
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import calibration
 from check_records import (FOLLOWUP_REQUEST, _check_formal_requirements, check_run_parameters, checked_files,
                            fingerprint, local, read, remaining_calls, require, round_records, verify_run)

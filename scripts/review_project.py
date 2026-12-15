@@ -6,11 +6,16 @@ activity monitor. Capture is the only mutation; review itself is read-only.
 from __future__ import annotations
 
 import argparse
+import sys
 from datetime import datetime, timezone
 import json
 import hashlib
 from pathlib import Path
 import re
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from check_reuse import check_reuse
 from check_regulation import check_regulation, regulation_scope
 from observation_sources import observations_overlap, observation_ids
@@ -20,7 +25,6 @@ from measurements import column_units, csv_statistic as _csv_statistic, verify_c
 from scientific_review import check_scientific_review, unavailable_findings
 from study_design import check_study_design
 from show_progress import render_progress
-import sys
 
 import calibration
 from precision import REGISTERED_OBSERVATIONS
@@ -1483,10 +1487,9 @@ def _external_pause(root, decision, budget, run_refs):
         require(source in cited, "Link the original external response to the affected attempt or alternative")
 
     original = source.read_text(encoding="utf-8-sig").strip()
-    try:
-        receipt = json.loads(original)
-    except ValueError:
-        receipt = None
+    # A malformed structured receipt must not turn into an ordinary text instruction.
+    receipt = parse_json(original) if original.startswith(("{", "[")) else None
+    require(receipt is None or isinstance(receipt, dict), "Expected one structured receipt")
     manual = "Pause unverified. Check the original source and keep the task unfinished pending human review"
     if reason in {"resources_unavailable", "missing_data"}:
         require(origin in {"resource_provider", "data_provider", "access_log"}, manual + ": external status source needed")

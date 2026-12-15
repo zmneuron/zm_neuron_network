@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from calibration import (SimulationBudget, assess_adoption, fingerprint,
+from calibration import (_recorded_simulation, SimulationBudget, assess_adoption, fingerprint,
                          freeze_candidate, require_frozen_precision, score_targets, validate_targets)
 
 
@@ -207,6 +207,21 @@ class CalibrationChecks(unittest.TestCase):
                 freeze_candidate(dict(self.score(), rows=rows), self.config)
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 assess_adoption(frozen, self.config, dict(evaluation, rows=rows))
+
+    def test_ambiguous_run_stage_cannot_hide_a_simulation_source(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            record = root/"run/run.json"
+            record.parent.mkdir()
+            result = record.parent/"value.csv"
+            result.write_text("x\n1\n", encoding="utf8")
+            record.write_text('{"stage":"simulation","stage":"experimental","output_sha256":{"run/value.csv":"x"}}',
+                              encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                _recorded_simulation(root, result)
+            record.write_text('{"stage":"simulation","output_sha256":{"run/value.csv":"x"}}', encoding="utf8")
+            self.assertTrue(_recorded_simulation(root, result))
 
     def test_budget_persists_counts_failures_and_reserves_confirmation(self):
         budget = SimulationBudget(12)

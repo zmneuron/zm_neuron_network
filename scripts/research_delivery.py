@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import csv
 import json
 import math
 import re
 from pathlib import Path
 import unicodedata
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import claim_sources
 import intervention_contrasts

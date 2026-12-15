@@ -35,6 +35,23 @@ class VoltageFitTests(unittest.TestCase):
                     voltage.plot_comparison(None, {}, target)
             self.assertEqual(path.read_bytes(), b"existing figure")
 
+    def test_ambiguous_limits_fail_before_the_original_recording_is_opened(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            limits = Path(tmp)/"limits.json"
+            for data in ('{"training_rmse_mv":0,"training_rmse_mv":2}',
+                         '{"late_rmse_mv":1e-9999}', '{"early_rmse_mv":NaN}'):
+                limits.write_text(data, encoding="utf8")
+                result = subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", joint_grid.__file__,
+                                         "never-open.nwb", "--development-limits", str(limits)],
+                                        capture_output=True, encoding="utf8", cwd=tmp, timeout=40)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ValueError: limits.json", result.stderr)
+                self.assertNotIn("FileNotFoundError", result.stderr)
+        with patch.object(joint_grid, "open_specimen") as opening, self.assertRaises(ValueError):
+            joint_grid.run(None, development_limits={"early_rmse_mv":10**600})
+        opening.assert_not_called()
+
     def test_recover_known_rc_from_sampled_voltages(self):
         fs = 20_000
         t_ms = 1000 * np.arange(fs) / fs

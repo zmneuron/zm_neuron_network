@@ -12,6 +12,9 @@ import json
 import sys
 from pathlib import Path
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import check_outputs
 from check_records import fingerprint, local, read, same_structure, verify_run
 from current_project import resolve_current_plan

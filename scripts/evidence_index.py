@@ -11,6 +11,9 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from check_records import parse_json, read
 
 DEFAULT = Path(__file__).resolve().parents[1] / "references" / "index"

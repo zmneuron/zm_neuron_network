@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import csv
 import itertools
 import json
 import math
 from pathlib import Path
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_records import RUN_SCHEMA, csv_number, read as read_json, verify_check, verify_run
 

@@ -2,12 +2,16 @@
 """Read-only completeness checks; no model execution or scientific validation."""
 
 import argparse
+import sys
 import csv
 import hashlib
 import json
 import re
 from collections import Counter
 from pathlib import Path
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_records import fingerprint, local, module_output_rules, read, verify_check
 

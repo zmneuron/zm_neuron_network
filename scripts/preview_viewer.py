@@ -21,6 +21,9 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from build_viewer import build_viewer, limited_bytes, MAX_HTML_BYTES
 from check_records import read, parse_json
 from current_project import resolve_current_plan
@@ -260,7 +263,7 @@ def serve(project):
                 length = int(self.headers.get("Content-Length", "0"))
                 if self.path != "/_stop" or not 0 < length <= 512:
                     raise ValueError("Invalid stop request")
-                body = json.loads(self.rfile.read(length))
+                body = parse_json(self.rfile.read(length))
                 if body.get("instance_id") != identity["instance_id"]:
                     raise ValueError("Wrong viewer instance")
             except (ValueError, TypeError, AttributeError):

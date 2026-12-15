@@ -6,11 +6,15 @@ the biological applicability of a source. See references/automatic-checks.md.
 from __future__ import annotations
 
 import argparse
+import sys
 import csv
 import json
 import math
 from collections import Counter
 from pathlib import Path
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_records import (checked_files, csv_records, finite, fingerprint, local,
                            parse_json, pointer_tokens, verify_check)

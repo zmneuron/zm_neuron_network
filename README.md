@@ -50,6 +50,8 @@ python -B -X utf8 evals/test_workflow.py
 
 缺少依赖时，可在独立环境中运行 `python -m pip install -r evals/requirements.txt`，再重新检查。[本版软件测试](evals/latest-workflow-results.json) · [适用范围与独立试用](evals/overall-review.md)
 
+[行为评测题](evals/evals.json)与自动化测试分开。用 `python -B -X utf8 evals/check_cases.py` 查看题目所需材料是否齐备。加 `--case 0` 可只取得第 0 题首轮问题及输入清单，不显示追问和评分答案。检查材料不会执行模型或给出评测分数。[使用说明](references/workflow-checks.md#检查技能本身是否有效)
+
 读取 [Allen 原始电压记录](references/fit-recordings.md)还需 h5py，绘制校准或拟合图还需 Matplotlib。要重现两轮合成网络的校准，依次在同一技能根目录运行以下命令。将 `../example-run` 换成一个尚不存在的目录。已有图件需要重画时，在第二条命令后加 `--output analysis/replot` 另存。
 
 ```sh

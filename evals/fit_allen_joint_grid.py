@@ -2,13 +2,33 @@
 
 import argparse
 import json
+import sys
 from itertools import product
 from math import isfinite, sqrt
 from pathlib import Path
 from statistics import fmean
 
-import numpy as np
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from check_records import read as read_limits
+
+# Resolve --help and reject ambiguous input before loading numerical dependencies.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("nwb", type=Path, help="Local path to the original Allen NWB file 491200821")
+    parser.add_argument("--compare-development", action="store_true",
+                        help="Compare fitted representations on the four development steps only")
+    parser.add_argument("--development-limits", type=Path,
+                        help="JSON of prespecified maximum training_rmse_mv, early_rmse_mv and/or late_rmse_mv")
+    args = parser.parse_args()
+    limits = read_limits(args.development_limits) if args.development_limits else None
+
+try:
+    import numpy as np
+except ModuleNotFoundError as error:
+    raise ModuleNotFoundError("Install NumPy in the active Python environment before fitting voltage data") from error
 from fit_allen_voltage import SPECIMEN, TRAIN, WEIGHTS, evaluate, fit, open_specimen, read_sweep
 
 
@@ -72,7 +92,7 @@ def run(path, *, development_only=False, development_limits=None):
         fields = {"training_rmse_mv", "early_rmse_mv", "late_rmse_mv"}
         if (not isinstance(development_limits, dict) or not development_limits
                 or not development_limits.keys() <= fields or
-                not all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in development_limits.values())):
+                not all(type(v) in (int, float) and 0 <= v <= sys.float_info.max and isfinite(v) for v in development_limits.values())):
             raise ValueError("Development limits must be prespecified nonnegative finite RMSE values in mV")
     with open_specimen(path) as nwb:
         training = [read_sweep(nwb, number, current) for number, current in TRAIN.items()]
@@ -108,13 +128,5 @@ def run(path, *, development_only=False, development_limits=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("nwb", type=Path, help="Local path to the original Allen NWB file 491200821")
-    parser.add_argument("--compare-development", action="store_true",
-                        help="Compare fitted representations on the four development steps only")
-    parser.add_argument("--development-limits", type=Path,
-                        help="JSON of prespecified maximum training_rmse_mv, early_rmse_mv and/or late_rmse_mv")
-    args = parser.parse_args()
-    limits = json.loads(args.development_limits.read_text(encoding="utf-8-sig")) if args.development_limits else None
     print(json.dumps(run(args.nwb, development_only=args.compare_development, development_limits=limits),
                      indent=2, allow_nan=False))

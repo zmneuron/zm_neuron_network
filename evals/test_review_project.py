@@ -22,6 +22,18 @@ import review_fixture as fixture
 from check_records import fingerprint, verify_run
 
 
+class ExternalDecisionChecks(unittest.TestCase):
+    def test_conflicting_instructions_do_not_authorize_a_pause(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root/"source.json").write_text('{"role":"user","content":"继续","content":"暂停"}', encoding="utf8")
+            decision = dict(stop_reason="user_decision", source_ref="source.json", source_kind="user",
+                            gap="unfinished", recovery_condition="user resumes", next_action="verify remaining work",
+                            attempts=[], source_excerpt="暂停")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                review_project._external_pause(root, decision, {}, [])
+
+
 class CompletionReviewChecks(unittest.TestCase):
     def test_legacy_resume_reads_runs_without_certifying_missing_history(self):
         plan_file = self.root / "docs/task_plan.json"

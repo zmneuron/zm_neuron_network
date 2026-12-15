@@ -28,6 +28,16 @@ class CalibrationFigureChecks(unittest.TestCase):
         self.summary["figure_inputs_sha256"] = self.write(self.summary["figure_inputs"], sources)
         self.write("results/summary.json", self.summary)
 
+    def test_reject_duplicate_or_ambiguous_values_in_preserved_bytes(self):
+        for raw in (b'{"x":1,"x":2}', b'{"n":1e-990}', b'[NaN]', b'[1e990]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                charts.decode(raw)
+        ref = "analysis/output/candidates.csv"
+        for table in ("id,id\nx,y\n", "id,rate\nx\n", "id,rate\nx,1,2\n"):
+            self.record({ref:self.write(ref, table)})
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                charts.Inputs(self.root).table(ref)
+
     def test_untouched_table_is_read_but_replacing_one_number_is_rejected(self):
         table = "analysis/output/candidates.csv"
         self.record({table: self.write(table, "id,rate\nc1,45\n")})

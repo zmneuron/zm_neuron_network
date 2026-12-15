@@ -21,6 +21,9 @@ import tempfile
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from check_records import csv_number, fingerprint as file_hash, read as read_json, require
 
 _ERRORS = (OSError, ValueError, SyntaxError, TypeError, KeyError, AttributeError, IndexError, OverflowError, csv.Error)
