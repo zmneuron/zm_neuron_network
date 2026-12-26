@@ -58,10 +58,19 @@ def _module_contract_errors(registry, modules):
     input_ports, output_ports = {}, {}
     state_ids = set()
     for mid, module in by_id.items():
-        for key in ("kind", "function_object", "equations_implementation", "parameters",
-                    "states_initialization", "outputs_connections", "timing"):
+        for key in ("kind", "function_object", "parameters", "states_initialization", "outputs_connections"):
             if not present(module.get(key)):
                 errors.append(f"module {mid}: strict contract missing {key}")
+        equations = module.get("equations_implementation")
+        if not isinstance(equations, dict) or any(not present(equations.get(key))
+                for key in ("representation", "equation_ref", "implementation_ref", "discretization")):
+            errors.append(f"module {mid}: equations_implementation requires representation, equation_ref, implementation_ref and discretization")
+        timing = module.get("timing")
+        if (not isinstance(timing, dict) or not present(timing.get("clock"))
+                or not present(timing.get("update_rule")) or not isinstance(timing.get("event_order"), list)
+                or not timing.get("event_order") or not present(timing.get("boundary"))
+                or not present(timing.get("sampling"))):
+            errors.append(f"module {mid}: timing requires clock, update_rule, event_order, boundary and sampling")
         for key in ("depends_on", "parameter_ids", "step_ids", "input_ports", "output_ports",
                     "state_variables", "update_order", "invariants", "failure_modes"):
             if not isinstance(module.get(key), list):
@@ -93,6 +102,15 @@ def _module_contract_errors(registry, modules):
                 endpoint = port.get("source" if kind == "input" else "destination")
                 if not isinstance(endpoint, str) or not endpoint.strip():
                     errors.append(f"module {mid}.{name}: {kind} endpoint is required")
+                elif not endpoint.startswith(("module:", "config:", "experiment:", "solver:",
+                                              "external:", "recording:", "analysis:")):
+                    errors.append(f"module {mid}.{name}: endpoint must use a declared namespace")
+                if not isinstance(port.get("shape"), str) or not port["shape"].strip():
+                    errors.append(f"module {mid}.{name}: port shape is required")
+                if kind == "input" and not isinstance(port.get("required"), bool):
+                    errors.append(f"module {mid}.{name}: input required must be boolean")
+                if kind == "output" and (not isinstance(port.get("role"), str) or not port["role"].strip()):
+                    errors.append(f"module {mid}.{name}: output role is required")
                 target[(mid, name)] = port
         states = module.get("state_variables", [])
         if isinstance(states, list):
@@ -151,6 +169,8 @@ def _module_contract_errors(registry, modules):
             source_unit = output_ports[(source_mid, source_port)].get("unit")
             if source_unit != port.get("unit") and not present(port.get("conversion")):
                 errors.append(f"module {mid}.{port.get('name')}: linked units differ without conversion")
+            if output_ports[(source_mid, source_port)].get("shape") != port.get("shape") and not present(port.get("shape_conversion")):
+                errors.append(f"module {mid}.{port.get('name')}: linked shapes differ without shape_conversion")
         for port in module.get("output_ports", []):
             if not isinstance(port, dict):
                 continue
@@ -166,6 +186,8 @@ def _module_contract_errors(registry, modules):
                 errors.append(f"module {target_mid}: port source {mid} missing from depends_on")
             if port.get("unit") != target.get("unit") and not present(target.get("conversion")):
                 errors.append(f"module {mid}.{port.get('name')}: linked units differ without conversion")
+            if port.get("shape") != target.get("shape") and not present(target.get("shape_conversion")):
+                errors.append(f"module {mid}.{port.get('name')}: linked shapes differ without shape_conversion")
     try:
         tuple(TopologicalSorter({mid: set(module.get("depends_on", [])) for mid, module in by_id.items()}).static_order())
     except CycleError:

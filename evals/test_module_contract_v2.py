@@ -21,13 +21,13 @@ def module(mid, deps=None, inputs=None, outputs=None, states=None, order=None):
         "step_ids": ["step"],
         "function_object": "synthetic function",
         "input_ports": inputs or [],
-        "equations_implementation": "synthetic equation",
+        "equations_implementation": {"representation": "discrete", "equation_ref": "docs/model.md#eq", "implementation_ref": "model.py:step", "discretization": "explicit"},
         "parameters": "synthetic parameters",
         "state_variables": states or [],
         "states_initialization": "zero at start",
         "output_ports": outputs or [],
         "outputs_connections": "declared ports",
-        "timing": "one update per step",
+        "timing": {"clock": "ms", "update_rule": "fixed step", "event_order": ["input", "state", "output"], "boundary": "left closed right open", "sampling": "every step"},
         "update_order": order or ["inputs -> outputs"],
         "invariants": [{"id": mid + ".finite", "expression": "all outputs are finite"}],
         "failure_modes": [{"id": mid + ".invalid", "trigger": "invalid input", "response": "stop"}],
@@ -75,6 +75,15 @@ class StrictModuleContractTests(unittest.TestCase):
         errors = checker._module_contract_errors(registry([a, b]), [a, b])
         self.assertTrue(any("state_id must be globally unique" in item for item in errors))
         self.assertTrue(any("update_order must include every state_id" in item for item in errors))
+
+    def test_endpoint_shape_and_timing_are_required(self):
+        source = module("source", outputs=[{"name": "voltage", "unit": "mV", "destination": "bad-endpoint", "role": "signal"}])
+        target = module("target", deps=["source"], inputs=[{"name": "input", "unit": "mV", "source": "module:source.voltage", "required": True}])
+        target["timing"] = {"clock": "ms"}
+        errors = checker._module_contract_errors(registry([source, target]), [source, target])
+        self.assertTrue(any("endpoint must use a declared namespace" in item for item in errors))
+        self.assertTrue(any("port shape is required" in item for item in errors))
+        self.assertTrue(any("timing requires" in item for item in errors))
 
 
 if __name__ == "__main__":

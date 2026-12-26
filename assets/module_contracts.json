@@ -23,13 +23,24 @@
       "function_object": "",
       "inputs": "",
       "input_ports": [],
-      "equations_implementation": "",
+      "equations_implementation": {
+        "representation": "",
+        "equation_ref": "",
+        "implementation_ref": "",
+        "discretization": ""
+      },
       "parameters": "",
       "state_variables": [],
       "states_initialization": "",
       "output_ports": [],
       "outputs_connections": "",
-      "timing": "",
+      "timing": {
+        "clock": "",
+        "update_rule": "",
+        "event_order": [],
+        "boundary": "",
+        "sampling": ""
+      },
       "update_order": [],
       "invariants": [],
       "failure_modes": [],

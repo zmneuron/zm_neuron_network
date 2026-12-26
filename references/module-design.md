@@ -11,8 +11,8 @@
 - 每个状态变量只有一个模块负责初始化、更新和重置。
 - 依赖图无环。`B.depends_on` 中出现 `A`，表示 B 读取 A 已完成的输出或状态。
 - 端口名称在模块内唯一，端口单位必须填写。不同单位之间必须登记显式换算和来源。
-- 每个输入端口都写出来源。来源可以是 `config:<path>`、`experiment:<id>`、`solver`、`external:<id>` 或 `module:<module_id>.<port>`。
-- 每个输出端口都写出目的。目的可以是 `recording:<name>`、`analysis:<name>`、`external:<id>` 或 `module:<module_id>.<port>`。
+- 每个输入端口都写出来源。来源可以是 `config:<path>`、`experiment:<id>`、`solver:<id>`、`external:<id>` 或 `module:<module_id>.<port>`。端口还必须登记形状和是否必需。
+- 每个输出端口都写出目的。目的可以是 `recording:<name>`、`analysis:<name>`、`external:<id>` 或 `module:<module_id>.<port>`，并登记输出形状和作用。不同形状必须有显式转换。
 - 模块连接引用另一个模块时，目标模块必须在 `depends_on` 中声明来源模块。这样可以从契约直接得到执行顺序。
 - 有状态模块必须写出初始化、更新、重置、记录策略和更新顺序。无状态模块也要写出输入到输出的计算顺序。
 - 每个模块至少登记一条不变量和一种失败情形。不变量应能由配置、输出或运行记录检查，失败情形应说明触发条件和处理方式。
@@ -30,13 +30,13 @@
 | `step_ids` | 任务计划中的步骤标识 |
 | `function_object` | 模块负责的科学对象和作用范围 |
 | `input_ports` | 输入端口数组，每项包含 `name`、`unit`、`source`、`shape` 和 `required` |
-| `equations_implementation` | 方程、离散方法、事件处理与源码函数的对应 |
+| `equations_implementation` | 对象，包含 `representation`、`equation_ref`、`implementation_ref` 和 `discretization` |
 | `parameters` | 参数含义、来源、范围和转换位置 |
 | `state_variables` | 状态数组，每项包含 `state_id`、`unit`、`initialization`、`update`、`reset` 和 `record` |
 | `states_initialization` | 初始化时机、平衡过程、随机来源和重置规则 |
 | `output_ports` | 输出端口数组，每项包含 `name`、`unit`、`destination`、`shape` 和 `role` |
 | `outputs_connections` | 输出如何接入下游、记录或观测映射 |
-| `timing` | 时间基准、采样步长、事件顺序、延迟和边界约定 |
+| `timing` | 对象，包含 `clock`、`update_rule`、`event_order`、`boundary` 和 `sampling` |
 | `update_order` | 模块内实际执行的顺序，必须覆盖所有状态变量 |
 | `invariants` | 可检查的不变量数组，每项包含 `id` 和 `expression` |
 | `failure_modes` | 失败情形数组，每项包含 `id`、`trigger` 和 `response` |
