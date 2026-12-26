@@ -1,18 +1,15 @@
 {
-  "executed_utc": "2026-12-15T10:39:28.569444+00:00",
+  "executed_utc": "2026-12-26T23:19:20.344086+08:00",
   "command": [
     "python",
     "-B",
     "-X",
     "utf8",
-    "evals/test_check_model.py",
-    "--report",
-    "../../results/accurate-check.json"
+    "evals/test_check_model.py"
   ],
-  "working_directory": "<skill_dir>",
   "python": "3.13.5",
   "checker_sha256": "6ef7749564958dcfe416e7f2f052dd88dcb782dac06da7db91bd002c4f8743d7",
-  "test_runner_sha256": "371af58c547840069a0d26b3582b8b01db8b29fd52546a52a3f92655e9cf72d2",
+  "test_runner_sha256": "53d6d79ecfe4c936a13808cead98ab0113381093385b8f70e772299b99d69628",
   "parameter_template_sha256": "2f8ea8165cc8bde0c1e82d789c38c129c773463e320b290a8c63ee136602076d",
   "dependencies_sha256": {
     "scripts/check_records.py": "ce52a49bb1bed785b35e8e99cdc88e584c5c71fc9268c3db86300fb61619eee9",

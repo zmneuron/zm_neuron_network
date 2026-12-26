@@ -3,12 +3,13 @@
   "tests_run": 49,
   "failures": 0,
   "errors": 0,
-  "time_utc": "2026-12-15T10:39:33.214876+00:00",
+  "time_utc": "2026-12-26T23:19:21.490317+08:00",
   "command": [
     "python",
-    "evals/test_check_outputs.py",
-    "--report",
-    "../../results/accurate-output-check.json"
+    "-B",
+    "-X",
+    "utf8",
+    "evals/test_check_outputs.py"
   ],
   "python": "3.13.5",
   "script_sha256": "c2124e3278ecd9b5387127556a50614379857fb2bbce520ae509acaa04e23d8a",
