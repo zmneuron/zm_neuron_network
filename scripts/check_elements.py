@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
@@ -31,6 +32,145 @@ PHASES = ("plan", "implemented", "delivery")
 
 def present(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _module_contract_errors(registry, modules):
+    """Validate the machine-readable module logic contract when schema v2 is enabled."""
+    if registry.get("contract_schema_version") != 2:
+        return []
+    errors = []
+    policy = registry.get("interface_policy")
+    if not isinstance(policy, dict):
+        return ["contract_schema_version 2 requires interface_policy"]
+    for key in ("unit_required", "single_state_owner", "acyclic_dependencies",
+                "explicit_update_order", "linked_ports_require_matching_units"):
+        if policy.get(key) is not True:
+            errors.append(f"interface_policy.{key} must be true")
+    by_id = {}
+    for module in modules:
+        mid = module.get("module_id") if isinstance(module, dict) else None
+        if not present(mid):
+            errors.append("strict module contract requires a nonempty module_id")
+            continue
+        if mid in by_id:
+            errors.append(f"strict module contract duplicates module_id: {mid}")
+        by_id[mid] = module
+    input_ports, output_ports = {}, {}
+    state_ids = set()
+    for mid, module in by_id.items():
+        for key in ("kind", "function_object", "equations_implementation", "parameters",
+                    "states_initialization", "outputs_connections", "timing"):
+            if not present(module.get(key)):
+                errors.append(f"module {mid}: strict contract missing {key}")
+        for key in ("depends_on", "parameter_ids", "step_ids", "input_ports", "output_ports",
+                    "state_variables", "update_order", "invariants", "failure_modes"):
+            if not isinstance(module.get(key), list):
+                errors.append(f"module {mid}: strict contract {key} must be a list")
+        deps = module.get("depends_on", [])
+        if isinstance(deps, list):
+            if len(deps) != len(set(deps)):
+                errors.append(f"module {mid}: duplicate depends_on entry")
+            for dep in deps:
+                if not isinstance(dep, str) or dep not in by_id or dep == mid:
+                    errors.append(f"module {mid}: invalid dependency {dep!r}")
+        for kind, key, target in (("input", "input_ports", input_ports), ("output", "output_ports", output_ports)):
+            ports = module.get(key, [])
+            if not isinstance(ports, list):
+                continue
+            seen = set()
+            for port in ports:
+                if not isinstance(port, dict):
+                    errors.append(f"module {mid}: {kind} port must be an object")
+                    continue
+                name = port.get("name")
+                if not isinstance(name, str) or not name.strip() or name in seen:
+                    errors.append(f"module {mid}: invalid or duplicate {kind} port name")
+                    continue
+                seen.add(name)
+                unit = port.get("unit")
+                if not isinstance(unit, str) or not unit.strip() or unit.strip().lower() in {"unknown", "todo", "tbd"}:
+                    errors.append(f"module {mid}.{name}: port unit is required")
+                endpoint = port.get("source" if kind == "input" else "destination")
+                if not isinstance(endpoint, str) or not endpoint.strip():
+                    errors.append(f"module {mid}.{name}: {kind} endpoint is required")
+                target[(mid, name)] = port
+        states = module.get("state_variables", [])
+        if isinstance(states, list):
+            seen_local = set()
+            for state in states:
+                if not isinstance(state, dict):
+                    errors.append(f"module {mid}: state variable must be an object")
+                    continue
+                sid = state.get("state_id")
+                if not isinstance(sid, str) or not sid.strip() or sid in seen_local or sid in state_ids:
+                    errors.append(f"module {mid}: state_id must be globally unique")
+                else:
+                    seen_local.add(sid)
+                    state_ids.add(sid)
+                for key in ("unit", "initialization", "update", "reset"):
+                    if not present(state.get(key)):
+                        errors.append(f"module {mid}/{sid}: state variable missing {key}")
+                if not isinstance(state.get("record"), bool):
+                    errors.append(f"module {mid}/{sid}: state variable record must be boolean")
+        order = module.get("update_order", [])
+        if isinstance(order, list):
+            if not order or any(not isinstance(item, str) or not item.strip() for item in order):
+                errors.append(f"module {mid}: update_order must contain nonempty steps")
+            state_names = {s.get("state_id") for s in module.get("state_variables", []) if isinstance(s, dict)}
+            if state_names and not state_names.issubset(set(order)):
+                errors.append(f"module {mid}: update_order must include every state_id")
+        for key, fields in (("invariants", ("id", "expression")), ("failure_modes", ("id", "trigger", "response"))):
+            values = module.get(key, [])
+            if isinstance(values, list):
+                seen = set()
+                for item in values:
+                    if not isinstance(item, dict) or any(not present(item.get(field)) for field in fields):
+                        errors.append(f"module {mid}: each {key[:-1]} needs {', '.join(fields)}")
+                        continue
+                    if item["id"] in seen:
+                        errors.append(f"module {mid}: duplicate {key[:-1]} id {item['id']}")
+                    seen.add(item["id"])
+                if not values:
+                    errors.append(f"module {mid}: strict contract requires {key}")
+    def endpoint(value):
+        match = re.fullmatch(r"module:([^./]+(?:[./][^./]+)*)\.([^./]+)", value or "")
+        return (match.group(1), match.group(2)) if match else None
+    for mid, module in by_id.items():
+        for port in module.get("input_ports", []):
+            if not isinstance(port, dict):
+                continue
+            ref = endpoint(port.get("source"))
+            if not ref:
+                continue
+            source_mid, source_port = ref
+            if (source_mid, source_port) not in output_ports:
+                errors.append(f"module {mid}.{port.get('name')}: source port does not exist")
+                continue
+            if source_mid not in module.get("depends_on", []):
+                errors.append(f"module {mid}: port source {source_mid} missing from depends_on")
+            source_unit = output_ports[(source_mid, source_port)].get("unit")
+            if source_unit != port.get("unit") and not present(port.get("conversion")):
+                errors.append(f"module {mid}.{port.get('name')}: linked units differ without conversion")
+        for port in module.get("output_ports", []):
+            if not isinstance(port, dict):
+                continue
+            ref = endpoint(port.get("destination"))
+            if not ref:
+                continue
+            target_mid, target_port = ref
+            target = input_ports.get((target_mid, target_port))
+            if target is None:
+                errors.append(f"module {mid}.{port.get('name')}: destination port does not exist")
+                continue
+            if mid not in by_id[target_mid].get("depends_on", []):
+                errors.append(f"module {target_mid}: port source {mid} missing from depends_on")
+            if port.get("unit") != target.get("unit") and not present(target.get("conversion")):
+                errors.append(f"module {mid}.{port.get('name')}: linked units differ without conversion")
+    try:
+        tuple(TopologicalSorter({mid: set(module.get("depends_on", [])) for mid, module in by_id.items()}).static_order())
+    except CycleError:
+        errors.append("module dependency graph contains a cycle")
+    return errors
 
 
 def parts(value):
@@ -140,6 +280,13 @@ def check(project, coverage, modules_path, checklist, phase, source_checklist=No
         modules = registry.get("modules")
         if not isinstance(modules, list) or not modules:
             raise ValueError("modules: at least one active module is required")
+        strict_errors = _module_contract_errors(registry, modules)
+        report["module_contract"] = {
+            "schema_version": registry.get("contract_schema_version", 1),
+            "strict": registry.get("contract_schema_version") == 2,
+            "errors": strict_errors,
+        }
+        review.errors.extend(strict_errors)
         if plan is None and (review.project / "docs/task_plan.json").is_file():
             plan = read(local(review.project, "docs/task_plan.json"))
         plan = plan or {}

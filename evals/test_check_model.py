@@ -393,12 +393,12 @@ class ModelChecks(unittest.TestCase):
         original = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.iterdir()}
         command = [sys.executable, "-B", str(SCRIPT), "--project", str(self.root), "--config", "config.json",
                    "--parameters", "parameters.csv", "--network", "network.json"]
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=False)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        self.assertEqual(result.returncode, 0, (result.stderr or "") + (result.stdout or ""))
         self.assertEqual(json.loads(result.stdout)["status"], "passed")
         after = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.iterdir()}
         self.assertEqual(after, original)
-        result = subprocess.run(command + ["--output", "config.json"], capture_output=True, text=True, encoding="utf-8", check=False)
+        result = subprocess.run(command + ["--output", "config.json"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(hashlib.sha256((self.root / "config.json").read_bytes()).hexdigest(), original["config.json"])
 

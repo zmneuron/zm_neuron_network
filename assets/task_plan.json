@@ -39,7 +39,9 @@
       "tier": "",
       "decisions": [],
       "model_choices": [],
-      "conditions": {"baseline": ""}
+      "conditions": {
+        "baseline": ""
+      }
     },
     "required_axes": [
       "execution",
@@ -52,7 +54,9 @@
     "independent_evidence": "biological",
     "independent_goal": "require_support",
     "component_calibration": {
-      "baseline": {"mode": "targets"}
+      "baseline": {
+        "mode": "targets"
+      }
     },
     "regulation": {
       "mode": "",
@@ -83,6 +87,7 @@
       "references/scientific-constraints.md",
       "references/construction-methods.md",
       "references/workflow-checks.md",
+      "references/module-design.md",
       "references/calibration.md",
       "references/run-compare-optimize.md",
       "references/result-delivery.md",

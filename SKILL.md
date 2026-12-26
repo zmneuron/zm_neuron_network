@@ -43,11 +43,15 @@ description: 用于计算神经科学中的神经元与神经网络建模。从�
 
 按[工程组织](references/project-layout.md)维护一份当前方法和[任务计划](assets/task_plan.json)。新工程用第 2 版计划，启用 `zm-neuron-review/2` 与 `zm-neuron-run/1`。按[实施条件](references/interview.md#何时结束提问并进入实施)，事先列明的本阶段必要决定至少 95% 有依据，且关键决定全部明确后，保存设计并实施。这个比例衡量设计的完整程度。生物预测精度另用预留实测和原单位误差评价。
 
+新建或实质修改模型时，先按科学职责划分模块，而不是按文件数量拆分。每个模块必须有唯一的状态所有者、明确的输入和输出端口、单位、直接依赖和更新顺序。模块契约检查不通过时，不进入大规模仿真。模块级通过也不能代替网络级和实测预测检查。
+
 ### 4. 从实际输入检查到输出
 
-正式网络对照[十四类、86 项要素](references/element-coverage.md)和[要素导航](references/model-elements.md)，保留固定编号。解释简化和不适用项，为启用模块落实七项定义。按[构建与运行检查](references/workflow-checks.md)先接通小系统，再按原规模复核[实际网络](references/network-accuracy.md)。从来源、[单位与推导](references/physical-units.md)到后端实例逐项对应，分别核对不同伙伴、实际接触、未连接细胞和空间延迟。
+正式网络对照[十四类、86 项要素](references/element-coverage.md)和[要素导航](references/model-elements.md)，保留固定编号。解释简化和不适用项，为启用模块落实七项定义。新建或实质修改模型时，按[模块设计与逻辑契约](references/module-design.md)为每个模块登记端口、状态所有者、依赖图、更新顺序、不变量和失败处理，并使用严格契约检查。按[构建与运行检查](references/workflow-checks.md)先接通小系统，再按原规模复核[实际网络](references/network-accuracy.md)。从来源、[单位与推导](references/physical-units.md)到后端实例逐项对应，分别核对不同伙伴、实际接触、未连接细胞和空间延迟。
 
 按主要预测选择[数值检查](references/automatic-checks.md)。从[接收记录](references/stimulus-accuracy.md)重算输入时刻、对象、幅度和电荷。用单事件与无输入对照查[突触响应和膜电流](references/synaptic-response.md)。固定实际网络、初态和外源事件，[细化步长](references/solver-accuracy.md)并以采用档判断。分别报告计数、尖峰时序与膜电位的误差，区分计算实现、数值精度和生物预测。条件不适用时按实际方程单独核实。
+
+正式运行前执行结构阶段检查，确认模块契约、参数绑定、输入输出和状态记录一致。运行后再执行实现阶段检查，确认检查记录覆盖实际源码、配置和输出。发现模块间逻辑矛盾时，先修正接口或执行顺序，再重新运行受影响的局部和整网检查。
 
 保存合并后的实际配置、代码、输入、随机来源、上游运行、原始输出和失败记录。新调用前先扣除历史消耗与在途任务，已完成的同一批次直接核验。评估构建、运行、保存的总成本，按[执行管理](references/execution-management.md)跟进到取得结果。恢复前核实任务是否在运行、保存状态能否接续、累计资源是否足够。发现输入、单位、时序或求解错误，先修正和复跑，再拟合。
 
