@@ -141,3 +141,6 @@ python -B evals/fit_allen_joint_grid.py "/path/to/491200821.nwb" --compare-devel
 ```text
 python -B evals/fit_allen_joint_grid.py "/path/to/491200821.nwb" --compare-development > "/path/to/results/development-comparison.json"
 ```
+# 观测角色与处理血缘
+
+拟合、模型选择和独立验证使用同一批原始记录时，保留各自的 `data_role`、观测 ID、父级实验单位和处理步骤。`scripts/lineage_audit.py` 可按 `protocol`、`cell`、`animal` 或 `donor` 检查两个数据集的独立层级。共享同一细胞的不同未参与选择的刺激协议可以作为协议级留出，但不能据此声称跨细胞或跨动物泛化。父级 ID 缺失时返回未评估，不按文件名或随机种子猜测独立。

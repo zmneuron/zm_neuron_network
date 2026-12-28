@@ -39,17 +39,25 @@ description: 用于计算神经科学中的神经元与神经网络建模。从�
 
 按[构建方法](references/construction-methods.md)、[科学约束](references/scientific-constraints.md)和[方法选型](references/method-discovery.md)比较候选模型。新建逐神经元网络优先采用足以表达必要机制与观测的点模型。形态相关效应不可省时按需用多区室。三维位置不代表细胞形态，有效参数不能解释为未实现的离子通道。扩展时核对[机制来源](references/mechanism-sources.md)、[耦合接口](references/mechanism-extension.md)与[跨尺度收支](references/multiscale-examples.md)。
 
+若改变网络规模、入度、连接密度或有效权重，先登记参考规模、实际规模、缩放规则、要保留的指标和不能同时保留的指标，再用 `scripts/scale_audit.py` 读取实际汇总值。未知或未运行的指标保持未评估，不能由一个均值相近推断整网等价。若模型含随机连接、随机初态或噪声，记录随机源、种子策略和实际重复，匹配干预可以使用共同随机数，但模拟重复不等同于新的生物样本。
+
 每条拟作出的主结论在[方法表](assets/construction_plan.md#文献与实测比较方案)占一行。登记对象和纳入条件、事件对齐、时窗、单位、分子分母、独立统计单位、重复合并方法、对照、取数位置和推翻解释的条件。将方程、符号、参数、单位换算与具体代码对应。**首次查看响应或选参前**划分[数据用途](references/workflow-checks.md#数据用途在第一次使用时确定)。参与选模的数值、方向和差异都属于筛选依据。
 
 按[工程组织](references/project-layout.md)维护一份当前方法和[任务计划](assets/task_plan.json)。新工程用第 2 版计划，启用 `zm-neuron-review/2` 与 `zm-neuron-run/1`。按[实施条件](references/interview.md#何时结束提问并进入实施)，事先列明的本阶段必要决定至少 95% 有依据，且关键决定全部明确后，保存设计并实施。这个比例衡量设计的完整程度。生物预测精度另用预留实测和原单位误差评价。
 
 新建或实质修改模型时，先按科学职责划分模块，而不是按文件数量拆分。每个模块必须有唯一的状态所有者、明确的输入和输出端口、单位、直接依赖和更新顺序。模块契约检查不通过时，不进入大规模仿真。模块级通过也不能代替网络级和实测预测检查。
 
+现有 v2 模块契约继续作为默认接口。只有研究任务确实需要表达双向反馈或联合求解时，才按[模块设计与逻辑契约](references/module-design.md)选择性使用 v3 的 `connections` 和读写语义。v3 先登记唯一的源—目标关系，再按 `state_snapshot`、`delayed`、`instantaneous` 或 `solver_group` 说明实际更新语义。物理反馈可以形成闭环，未定义的同一步代数环必须停止。v1/v2 工程只读兼容时明确标为旧版未核实，不要求历史工程无依据地重写。单位比例由 `physical_units.py` 独立复算，不同物理量之间必须给出方程、参数和实现入口。结构检查与运行时不变量检查分开报告。
+
 ### 4. 从实际输入检查到输出
 
 正式网络对照[十四类、86 项要素](references/element-coverage.md)和[要素导航](references/model-elements.md)，保留固定编号。解释简化和不适用项，为启用模块落实七项定义。新建或实质修改模型时，按[模块设计与逻辑契约](references/module-design.md)为每个模块登记端口、状态所有者、依赖图、更新顺序、不变量和失败处理，并使用严格契约检查。按[构建与运行检查](references/workflow-checks.md)先接通小系统，再按原规模复核[实际网络](references/network-accuracy.md)。从来源、[单位与推导](references/physical-units.md)到后端实例逐项对应，分别核对不同伙伴、实际接触、未连接细胞和空间延迟。
 
 按主要预测选择[数值检查](references/automatic-checks.md)。从[接收记录](references/stimulus-accuracy.md)重算输入时刻、对象、幅度和电荷。用单事件与无输入对照查[突触响应和膜电流](references/synaptic-response.md)。固定实际网络、初态和外源事件，[细化步长](references/solver-accuracy.md)并以采用档判断。分别报告计数、尖峰时序与膜电位的误差，区分计算实现、数值精度和生物预测。条件不适用时按实际方程单独核实。
+
+在采用具体后端前，按[后端与实测数据检查](references/backend-runtime.md)运行最小实际对象并保存后端读回结果。后端不可用时保留阻断原因，不能用手工输出或其他数学表示替代。具备原始记录时，再按记录的协议、样本层级和留出划分完成实测拟合与独立核对。
+
+先运行 `scripts/model_profiles.py` 选择适合模型表示和求解器的检查。随机、变步长、多区室和多时钟模型不套用固定步长逐点一致标准。模型输出与实验读数之间若存在观测变换，登记单位、采样、预处理和统计单位。留出或跨对象主张需要的独立层级由 `scripts/lineage_audit.py` 按 protocol、cell、animal 或 donor 选择，缺少父级 ID 时标为未评估。
 
 正式运行前执行结构阶段检查，确认模块契约、参数绑定、输入输出和状态记录一致。运行后再执行实现阶段检查，确认检查记录覆盖实际源码、配置和输出。发现模块间逻辑矛盾时，先修正接口或执行顺序，再重新运行受影响的局部和整网检查。
 

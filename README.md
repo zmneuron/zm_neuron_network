@@ -39,6 +39,8 @@ git -C "$env:USERPROFILE\.agents\skills\zm_neuron_network" pull --ff-only
 
 ## 目录与自检
 
+模型检查按实际表示选择。可用 `python scripts/model_profiles.py --input model_profile.json` 查看适用的数值检查，未知模型会保持 `not_evaluated`，不会伪造通过。改变网络规模时，用 `scripts/scale_audit.py` 记录参考规模、实际规模、缩放因子和要保留的统计量；验证数据的协议/细胞/动物/供体独立层级可用 `scripts/lineage_audit.py` 审查。以上工具只整理声明与实际记录，不替代后端仿真、实验数据或机制复核。
+
 检查[模型构建准确性](references/network-accuracy.md)时，先核对参数与实际网络，再沿接收端刺激、突触响应和膜电流复算。分别评估放电数、尖峰时刻和膜电位的数值误差。要直接比较数值积分与解析解，可在技能根目录运行下面的[双细胞示例](references/solver-accuracy.md)，输出到一个新目录，只需 Python 标准库。
 
 ```text
@@ -47,7 +49,11 @@ python -I -B -X utf8 evals/circuit_accuracy_case.py --workspace ../two-cells
 
 示例预先设定的电压容差为 0.12 mV。三个步长中，1 ms 超出容差，0.5 和 0.25 ms 达标。结果只说明这次算例的数值误差。
 
+需要确认目标后端时，先运行[后端与实测数据检查](references/backend-runtime.md)中的最小实际对象。该检查会区分后端执行、真实记录拟合和生物学解释，不会把合成算例当作实测验证。
+
 [建模方法](SKILL.md) · [报告模板](assets/results_report.md) · [运行环境与参数](references/host-integration.md) · [更新记录](CHANGELOG.md)
+
+[本轮模型构建升级记录](evals/model-construction-upgrade-report.md)
 
 索引和一般结构检查可只用 Python 标准库。完整软件测试需要 Python 3.11 或更高版本及 [NumPy、SciPy 和 Pillow](evals/requirements.txt)，无需下载实验数据。配对置信区间用 SciPy，完整 PNG 阅读版核对用 Pillow。在技能根目录先检查依赖。环境就绪后运行整套测试。
 

@@ -85,6 +85,17 @@ class StrictModuleContractTests(unittest.TestCase):
         self.assertTrue(any("port shape is required" in item for item in errors))
         self.assertTrue(any("timing requires" in item for item in errors))
 
+    def test_v2_rejects_arbitrary_cross_quantity_conversion_text(self):
+        source = module("source", outputs=[{"name": "current", "unit": "nA", "destination": "module:target.input", "shape": "scalar", "role": "signal"}])
+        target = module("target", deps=["source"], inputs=[{"name": "input", "unit": "mV", "source": "module:source.current", "shape": "scalar", "required": True, "conversion": "anything"}])
+        errors = checker._module_contract_errors(registry([source, target]), [source, target])
+        self.assertTrue(any("arbitrary conversion text" in item for item in errors))
+
+    def test_v2_explicit_snapshot_feedback_is_not_rejected_as_a_cycle(self):
+        a = module("a", deps=["b"], inputs=[{"name": "input", "unit": "mV", "source": "module:b.output", "shape": "scalar", "required": True, "read_semantics": "state_snapshot"}], outputs=[{"name": "output", "unit": "mV", "destination": "module:b.input", "shape": "scalar", "role": "signal"}])
+        b = module("b", deps=["a"], inputs=[{"name": "input", "unit": "mV", "source": "module:a.output", "shape": "scalar", "required": True, "read_semantics": "state_snapshot"}], outputs=[{"name": "output", "unit": "mV", "destination": "module:a.input", "shape": "scalar", "role": "signal"}])
+        self.assertFalse(any("cycle" in item for item in checker._module_contract_errors(registry([a, b]), [a, b])))
+
 
 if __name__ == "__main__":
     unittest.main()

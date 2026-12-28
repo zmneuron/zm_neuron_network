@@ -97,6 +97,33 @@ class ElementChecks(unittest.TestCase):
         self.assertEqual(result["covered_items"], 86)
         self.assertFalse(result["source_checklist_compared"])
 
+    def test_public_check_accepts_structured_v2_contract_fields(self):
+        module = self.registry["modules"][0]
+        self.registry.update(contract_schema_version=2, interface_policy={
+            "unit_required": True, "single_state_owner": True,
+            "acyclic_dependencies": True, "explicit_update_order": True,
+            "linked_ports_require_matching_units": True,
+        })
+        module.update(
+            kind="synthetic", depends_on=[], parameter_ids=[], step_ids=["build"],
+            input_ports=[], output_ports=[], state_variables=[], update_order=["compute output"],
+            equations_implementation={"representation": "discrete", "equation_ref": "docs/model_spec.md#eq",
+                                     "implementation_ref": "model/build.py:step", "discretization": "explicit"},
+            timing={"clock": "ms", "update_rule": "fixed_step", "event_order": ["input", "output"],
+                    "boundary": "left_closed_right_open", "sampling": "every_step"},
+            invariants=[{"id": "finite", "expression": "all outputs are finite"}],
+            failure_modes=[{"id": "invalid", "trigger": "invalid input", "response": "stop"}],
+        )
+        result = self.run_check()
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["module_contract"]["structural_status"], "passed")
+
+    def test_unknown_contract_schema_is_rejected_by_public_check(self):
+        self.registry["contract_schema_version"] = 99
+        result = self.run_check()
+        self.assertFalse(result["passed"], result)
+        self.assertIn("unsupported contract_schema_version", str(result["errors"]))
+
     def test_single_cell_can_omit_network(self):
         self.registry["model_scope"] = "single_cell"
         for row in self.rows:
